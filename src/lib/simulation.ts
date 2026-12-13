@@ -1,5 +1,15 @@
 import { FilingStatus, SimulationParams, SimulationResult, YearData } from '../types';
-import { TAX_BRACKETS, STANDARD_DEDUCTION, RMD_TABLE, LTCG_BRACKETS, IRS_LIMITS_2026 } from '../constants';
+import {
+  TAX_BRACKETS,
+  STANDARD_DEDUCTION,
+  SENIOR_STANDARD_DEDUCTION_65,
+  RMD_TABLE,
+  LTCG_BRACKETS,
+  IRS_LIMITS_2026,
+  NIIT_RATE,
+  NIIT_THRESHOLDS,
+  IRMAA_BRACKETS_2026,
+} from '../constants';
 
 export function getIrs401kLimits(age: number, inflationFactor: number, filingStatus: FilingStatus = 'Single') {
   const earners = filingStatus === 'MFJ' ? 2 : 1;
@@ -31,46 +41,52 @@ export function getIrs401kLimits(age: number, inflationFactor: number, filingSta
   };
 }
 
+export function getStandardDeduction(age: number, filingStatus: FilingStatus, inflationFactor: number): number {
+  const base = STANDARD_DEDUCTION[filingStatus] || STANDARD_DEDUCTION.MFJ;
+  const seniorBonus = age >= 65 ? (SENIOR_STANDARD_DEDUCTION_65[filingStatus] || 0) : 0;
+  return (base + seniorBonus) * inflationFactor;
+}
+
 export function runSimulation(params: SimulationParams): SimulationResult {
-  const sanitize = (v: any) => (typeof v === 'number' && !isNaN(v) ? v : 0);
+  const sanitize = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
   const currentAge = Math.max(1, sanitize(params.currentAge));
   const retirementAge = sanitize(params.retirementAge);
   const filingStatus = params.filingStatus;
-  const currentBrokerageBalance = sanitize(params.currentBrokerageBalance);
-  const currentBrokerageBasis = sanitize(params.currentBrokerageBasis);
-  const currentTraditionalBalance = sanitize(params.currentTraditionalBalance);
-  const currentRothBalance = sanitize(params.currentRothBalance);
-  const currentIncome = sanitize(params.currentIncome);
-  const annualSpending = sanitize(params.annualSpending);
+  const currentBrokerageBalance = Math.max(0, sanitize(params.currentBrokerageBalance));
+  const currentBrokerageBasis = Math.min(currentBrokerageBalance, Math.max(0, sanitize(params.currentBrokerageBasis)));
+  const currentTraditionalBalance = Math.max(0, sanitize(params.currentTraditionalBalance));
+  const currentRothBalance = Math.max(0, sanitize(params.currentRothBalance));
+  const currentIncome = Math.max(0, sanitize(params.currentIncome));
+  const annualSpending = Math.max(0, sanitize(params.annualSpending));
   const inflationRate = sanitize(params.inflationRate);
   const marketGrowthRate = sanitize(params.marketGrowthRate);
   const gapYearStartAge = sanitize(params.gapYearStartAge);
-  const gapYearDuration = sanitize(params.gapYearDuration);
-  const gapYearIncome = sanitize(params.gapYearIncome);
-  const annualRothConversion = sanitize(params.annualRothConversion);
+  const gapYearDuration = Math.max(0, sanitize(params.gapYearDuration));
+  const gapYearIncome = Math.max(0, sanitize(params.gapYearIncome));
+  const annualRothConversion = Math.max(0, sanitize(params.annualRothConversion));
 
   const nqdcTranches = (params.nqdcPlans || [])
     .filter((plan) => plan.enabled !== false)
     .map((plan) => {
-    const contribution = Math.max(0, sanitize(plan.contribution));
-    const contributionAge = Math.max(currentAge, sanitize(plan.contributionAge));
-    const minVestingAge = Math.max(currentAge + 5, contributionAge + 1);
-    const vestingAge = Math.max(minVestingAge, sanitize(plan.vestingAge));
-    const payoutYears =
-      plan.distributionSchedule === 'lump_sum'
-        ? 1
-        : plan.distributionSchedule === '10_year'
-        ? 10
-        : 5;
-    return {
-      contribution,
-      contributionAge,
-      vestingAge,
-      payoutYears,
-      balance: 0,
-    };
-  });
+      const contribution = Math.max(0, sanitize(plan.contribution));
+      const contributionAge = Math.max(currentAge, sanitize(plan.contributionAge));
+      const minVestingAge = Math.max(currentAge + 5, contributionAge + 1);
+      const vestingAge = Math.max(minVestingAge, sanitize(plan.vestingAge));
+      const payoutYears =
+        plan.distributionSchedule === 'lump_sum'
+          ? 1
+          : plan.distributionSchedule === '10_year'
+          ? 10
+          : 5;
+      return {
+        contribution,
+        contributionAge,
+        vestingAge,
+        payoutYears,
+        balance: 0,
+      };
+    });
 
   let brokerageBalance = currentBrokerageBalance;
   let brokerageBasis = currentBrokerageBasis;
@@ -91,14 +107,18 @@ export function runSimulation(params: SimulationParams): SimulationResult {
     const isRetired = age >= retirementAge;
     const isGapYear = params.enableGapYear && age >= gapYearStartAge && age < gapYearStartAge + gapYearDuration;
 
-    // 1. Calculate Spending (Inflation adjusted)
+    // 1. Calculate Spending & One-Time Events (all user inputs are in Today's Dollars and indexed by inflation)
     let spending = annualSpending * inflationFactor;
 
-    // Filter events for this age
-    const yearEvents = (params.events || []).filter(e => e.age === age);
+    const yearEvents = (params.events || [])
+      .filter((e) => e.age === age)
+      .map((e) => ({
+        ...e,
+        amount: e.amount * inflationFactor,
+      }));
     let eventInflow = 0;
-    
-    yearEvents.forEach(e => {
+
+    yearEvents.forEach((e) => {
       if (e.type === 'expense') {
         spending += Math.abs(e.amount);
       } else {
@@ -106,51 +126,48 @@ export function runSimulation(params: SimulationParams): SimulationResult {
       }
     });
 
-    // 2. Calculate Income & Pre-Tax Deferrals
+    // 2. Calculate Earned Income & Pre-Tax Deferrals (new paycheck contributions earn mid-year compounding at Step 9)
     let income = 0;
     let actual401kContribution = 0;
     if (!isRetired && !isGapYear) {
-      income = currentIncome * Math.pow(1 + params.incomeIncreaseRate, yearOffset);
-      // Adjust Traditional 401(k) contribution by IRS inflation rate (and auto-max to IRS 402(g) + age catch-up if enabled)
+      income = currentIncome * Math.pow(1 + sanitize(params.incomeIncreaseRate), yearOffset);
       const target401k = params.maxOutTraditional401k
         ? irsLimits.maxElectiveDeferral
         : Math.min(sanitize(params.traditional401kContribution) * inflationFactor, irsLimits.maxElectiveDeferral);
       actual401kContribution = Math.min(income, Math.max(0, target401k));
-      // Traditional 401k reduces taxable income and adds to balance
-      traditionalBalance += actual401kContribution;
     } else if (isGapYear) {
       income = gapYearIncome * inflationFactor;
     }
 
-    // Pre-tax NQDC deferrals across all elections scheduled for this age (capped at remaining W-2 income after Traditional 401k)
+    // Track current-year NQDC deferrals separately so they earn mid-year growth at Step 9
     let actualNqdcContribution = 0;
     let availableW2ForNqdc = Math.max(0, income - actual401kContribution);
-    for (const tranche of nqdcTranches) {
+    const trancheNewDeferrals = new Array<number>(nqdcTranches.length).fill(0);
+    for (let t = 0; t < nqdcTranches.length; t++) {
+      const tranche = nqdcTranches[t];
       if (age === tranche.contributionAge && tranche.contribution > 0 && availableW2ForNqdc > 0) {
         const deferred = Math.min(availableW2ForNqdc, tranche.contribution);
-        tranche.balance += deferred;
+        trancheNewDeferrals[t] = deferred;
         actualNqdcContribution += deferred;
         availableW2ForNqdc -= deferred;
       }
     }
 
-    // 3. Social Security Calculation
+    // 3. Social Security Calculation (inflation-indexed)
     let ssIncome = 0;
     if (age >= params.ssStartAge) {
-      ssIncome = params.ssAnnualBenefit * Math.pow(1 + inflationRate, yearOffset);
+      ssIncome = Math.max(0, sanitize(params.ssAnnualBenefit)) * inflationFactor;
     }
 
-    // 4. RMD Calculation
+    // 4. Required Minimum Distribution (RMD) starting at age 73 — deducted immediately from Traditional balance!
     let rmdAmount = 0;
-    if (age >= 73) {
+    if (age >= 73 && traditionalBalance > 0) {
       const divisor = RMD_TABLE[age] || RMD_TABLE[100];
-      rmdAmount = traditionalBalance / divisor;
+      rmdAmount = Math.min(traditionalBalance, traditionalBalance / divisor);
+      traditionalBalance = Math.max(0, traditionalBalance - rmdAmount);
     }
 
     // 4b. NQDC Vesting & Distribution (IRC Section 409A) — evaluated independently per election tranche
-    // Both deferred principal and all accumulated market growth are taxed strictly as Ordinary Income
-    // upon distribution (never STCG/LTCG), with NO 10% early withdrawal penalty before age 59.5.
-    // During multi-year installments (5 or 10 years), each tranche's remaining balance continues growing at marketGrowthRate.
     let nqdcDistribution = 0;
     for (const tranche of nqdcTranches) {
       if (tranche.balance > 0 && age >= tranche.vestingAge && age < tranche.vestingAge + tranche.payoutYears) {
@@ -161,15 +178,17 @@ export function runSimulation(params: SimulationParams): SimulationResult {
       }
     }
 
-    // 5. Roth Conversion
+    // 5. Optional Gap-Year Roth Conversion (indexed for inflation and deducted from Traditional immediately so balance can never go negative)
     let conversionAmount = 0;
-    if (isGapYear) {
-      conversionAmount = Math.min(annualRothConversion, traditionalBalance);
+    if (isGapYear && traditionalBalance > 0 && annualRothConversion > 0) {
+      const targetConversion = annualRothConversion * inflationFactor;
+      conversionAmount = Math.min(targetConversion, traditionalBalance);
+      traditionalBalance = Math.max(0, traditionalBalance - conversionAmount);
     }
 
-    // 6. Tax Calculation (Ordinary Income & Dividends)
-    const ordinaryDividends = brokerageBalance * params.ordinaryDividendRate;
-    const qualifiedDividends = brokerageBalance * params.qualifiedDividendRate;
+    // 6. Unified Tax & Surcharge Evaluation (2026 IRS Brackets, Age 65+ Senior Deduction, 3.8% NIIT, Effective State Tax & 2-Year Lookback Medicare IRMAA)
+    const ordinaryDividends = brokerageBalance * Math.max(0, sanitize(params.ordinaryDividendRate));
+    const qualifiedDividends = brokerageBalance * Math.max(0, sanitize(params.qualifiedDividendRate));
 
     const otherGrossIncome =
       (income - actual401kContribution - actualNqdcContribution) +
@@ -177,28 +196,82 @@ export function runSimulation(params: SimulationParams): SimulationResult {
       nqdcDistribution +
       conversionAmount +
       ordinaryDividends;
-    const taxableSS = calculateTaxableSS(ssIncome, otherGrossIncome + qualifiedDividends, filingStatus);
-    const ordinaryGrossIncome = otherGrossIncome + taxableSS;
-    
-    const standardDeduction = (STANDARD_DEDUCTION[filingStatus] || STANDARD_DEDUCTION.MFJ) * inflationFactor;
 
-    // Correct Taxable Income stacking:
-    // 1. Total Taxable Income = (Ordinary Gross + Qualified Dividends) - Standard Deduction
-    // 2. Ordinary Taxable = max(0, Ordinary Gross - Standard Deduction)
-    // 3. Qualified/LTCG Taxable = max(0, totalTaxable - ordinaryTaxable)
+    const standardDeduction = getStandardDeduction(age, filingStatus, inflationFactor);
+    const effectiveStateRate = Math.min(
+      0.25,
+      Math.max(0, isRetired ? sanitize(params.retirementStateTaxRate) : sanitize(params.workingStateTaxRate))
+    );
+    const exemptSSFromState = params.exemptSocialSecurityFromStateTax !== false;
 
-    const totalTaxableIncomeStart = Math.max(0, (ordinaryGrossIncome + qualifiedDividends) - standardDeduction);
-    const ordinaryTaxableIncome = Math.max(0, ordinaryGrossIncome - standardDeduction);
-    const ltcgTaxableIncomeStart = totalTaxableIncomeStart - ordinaryTaxableIncome;
+    // Medicare IRMAA (Age 65+, 2-year MAGI lookback)
+    let irmaaSurcharge = 0;
+    let irmaaLookbackMagi = 0;
+    if (params.enableIrmaa !== false && age >= 65) {
+      if (years.length >= 2) {
+        irmaaLookbackMagi = years[years.length - 2].magi;
+      } else {
+        const lookbackAge = age - 2;
+        if (lookbackAge < retirementAge) {
+          const preSim401k = params.maxOutTraditional401k
+            ? getIrs401kLimits(lookbackAge, 1, filingStatus).maxElectiveDeferral
+            : sanitize(params.traditional401kContribution);
+          irmaaLookbackMagi = Math.max(0, currentIncome - preSim401k);
+        } else {
+          irmaaLookbackMagi = annualSpending;
+        }
+      }
+      irmaaSurcharge = calculateIrmaa(irmaaLookbackMagi, filingStatus, inflationFactor);
+    }
 
-    const { tax: ordinaryTax, marginalRate } = calculateTax(ordinaryTaxableIncome, filingStatus, inflationFactor);
+    const evalTaxState = (realizedGain: number, tradWithdrawal: number) => {
+      const totalOtherGross = otherGrossIncome + tradWithdrawal;
+      const totalTaxableSS = calculateTaxableSS(
+        ssIncome,
+        totalOtherGross + qualifiedDividends + realizedGain,
+        filingStatus
+      );
+      const totalOrdinaryGross = totalOtherGross + totalTaxableSS;
 
-    // Initial tax on qualified dividends (before any capital gains from withdrawals)
-    let dividendTax = calculateCapitalGainsTax(ordinaryTaxableIncome, ltcgTaxableIncomeStart, filingStatus, inflationFactor);
+      const totalTaxable = Math.max(0, (totalOrdinaryGross + qualifiedDividends + realizedGain) - standardDeduction);
+      const ordinaryTaxable = Math.max(0, totalOrdinaryGross - standardDeduction);
+      const ltcgTaxable = totalTaxable - ordinaryTaxable;
+
+      const { tax: ordTax, marginalRate: margRate } = calculateTax(ordinaryTaxable, filingStatus, inflationFactor);
+      const ltcgTax = calculateCapitalGainsTax(ordinaryTaxable, ltcgTaxable, filingStatus, inflationFactor);
+
+      const nii = ordinaryDividends + qualifiedDividends + realizedGain;
+      const magi = totalOrdinaryGross + qualifiedDividends + realizedGain;
+      const niitTax = calculateNiit(nii, magi, filingStatus);
+
+      const stateTaxableBase =
+        totalOtherGross +
+        (exemptSSFromState ? 0 : totalTaxableSS) +
+        qualifiedDividends +
+        realizedGain;
+      const stateTax = Math.max(0, stateTaxableBase) * effectiveStateRate;
+
+      return {
+        totalTaxableSS,
+        totalOrdinaryGross,
+        ordinaryTaxable,
+        ltcgTaxable,
+        ordTax,
+        margRate,
+        ltcgTax,
+        niitTax,
+        stateTax,
+        magi,
+        totalTax: ordTax + ltcgTax + niitTax + stateTax,
+      };
+    };
+
+    const baseTaxState = evalTaxState(0, 0);
+    const dividendTax = baseTaxState.ltcgTax;
+    let currentTaxState = baseTaxState;
 
     // 7. Cash Flow Management
-    // Net cash flow = regular income (after pre-tax 401k & NQDC) + SS + RMD + NQDC payout + dividends + eventInflow - spending - taxes so far
-    let netCashFlow =
+    const netCashFlow =
       (income - actual401kContribution - actualNqdcContribution) +
       rmdAmount +
       nqdcDistribution +
@@ -207,31 +280,27 @@ export function runSimulation(params: SimulationParams): SimulationResult {
       qualifiedDividends +
       eventInflow -
       spending -
-      ordinaryTax -
-      dividendTax;
+      irmaaSurcharge -
+      baseTaxState.totalTax;
     let withdrawnFromBrokerage = 0;
     let withdrawnFromTraditional = 0;
     let withdrawnFromRoth = 0;
     let megaRothContribution = 0;
     let earlyWithdrawalPenalty = 0;
-    let extraOrdinaryTax = 0;
-    let capitalGainsTax = 0;
-    let totalTaxableCapitalGains = ltcgTaxableIncomeStart; // Tracks total taxable LTCG (dividends + gains)
-    let finalMarginalRate = marginalRate;
-
     let realizedBrokerageGains = 0;
+    let retainedDividendSurplus = 0;
+    let newBrokerageContribution = 0;
 
     if (netCashFlow < 0) {
       let neededFromAssets = Math.abs(netCashFlow);
 
-      // A. Withdraw from Brokerage first using exact binary-search gross-up (zero over-withdrawal leakage)
+      // A. Withdraw from Brokerage first using exact binary-search gross-up
       if (brokerageBalance > 0 && neededFromAssets > 0.01) {
         const gainRatio = Math.max(0, (brokerageBalance - brokerageBasis) / brokerageBalance);
-        const calcLtcgTaxableForGain = (gain: number) =>
-          Math.max(0, (ordinaryGrossIncome + qualifiedDividends + gain) - standardDeduction) - ordinaryTaxableIncome;
-        const calcExtraCgTax = (w: number) =>
-          calculateCapitalGainsTax(ordinaryTaxableIncome, calcLtcgTaxableForGain(w * gainRatio), filingStatus, inflationFactor) - dividendTax;
-        const calcNetFromBrokerage = (w: number) => w - calcExtraCgTax(w);
+        const calcNetFromBrokerage = (w: number) => {
+          const nextState = evalTaxState(w * gainRatio, 0);
+          return w - (nextState.totalTax - baseTaxState.totalTax);
+        };
 
         let w = 0;
         if (calcNetFromBrokerage(brokerageBalance) <= neededFromAssets) {
@@ -251,56 +320,29 @@ export function runSimulation(params: SimulationParams): SimulationResult {
         }
 
         realizedBrokerageGains = w * gainRatio;
-        const extraCg = calcExtraCgTax(w);
+        const afterBrokState = evalTaxState(realizedBrokerageGains, 0);
+        const incrementalTax = afterBrokState.totalTax - baseTaxState.totalTax;
         withdrawnFromBrokerage = w;
-        capitalGainsTax = extraCg;
-        totalTaxableCapitalGains = calcLtcgTaxableForGain(realizedBrokerageGains);
+        currentTaxState = afterBrokState;
 
         const basisWithdrawn = w * (1 - gainRatio);
         brokerageBalance = Math.max(0, brokerageBalance - w);
         brokerageBasis = Math.max(0, brokerageBasis - basisWithdrawn);
 
-        neededFromAssets = Math.max(0, neededFromAssets - (w - extraCg));
+        neededFromAssets = Math.max(0, neededFromAssets - (w - incrementalTax));
       }
 
-      // Helper for exact Traditional withdrawal gross-up (accounts for ordinary brackets, SS taxability, LTCG stacking & 10% penalty)
+      // Helper for exact Traditional withdrawal gross-up
       const executeTraditionalWithdrawal = (penaltyRate: number) => {
         if (neededFromAssets <= 0.01 || traditionalBalance <= 0) return;
 
-        const baseLtcgTax = dividendTax + capitalGainsTax;
+        const prevState = currentTaxState;
         const evalTrad = (w: number) => {
-          const totalOtherGross = otherGrossIncome + w;
-          const totalTaxableSS = calculateTaxableSS(
-            ssIncome,
-            totalOtherGross + qualifiedDividends + realizedBrokerageGains,
-            filingStatus
-          );
-          const totalOrdinaryGross = totalOtherGross + totalTaxableSS;
-          const newOrdinaryTaxable = Math.max(0, totalOrdinaryGross - standardDeduction);
-          const newTotalTaxable = Math.max(
-            0,
-            (totalOrdinaryGross + qualifiedDividends + realizedBrokerageGains) - standardDeduction
-          );
-          const newLtcgTaxable = newTotalTaxable - newOrdinaryTaxable;
-
-          const { tax: newOrdTax, marginalRate: newMargRate } = calculateTax(
-            newOrdinaryTaxable,
-            filingStatus,
-            inflationFactor
-          );
-          const newTotalLtcgTax = calculateCapitalGainsTax(
-            newOrdinaryTaxable,
-            newLtcgTaxable,
-            filingStatus,
-            inflationFactor
-          );
-
-          const extraOrd = newOrdTax - ordinaryTax;
-          const extraLtcg = Math.max(0, newTotalLtcgTax - baseLtcgTax);
+          const nextState = evalTaxState(realizedBrokerageGains, w);
+          const incrementalTax = nextState.totalTax - prevState.totalTax;
           const penalty = w * penaltyRate;
-          const netCash = w - extraOrd - extraLtcg - penalty;
-
-          return { extraOrd, extraLtcg, penalty, netCash, newMargRate, newLtcgTaxable };
+          const netCash = w - incrementalTax - penalty;
+          return { nextState, penalty, netCash };
         };
 
         let w = 0;
@@ -323,29 +365,22 @@ export function runSimulation(params: SimulationParams): SimulationResult {
         const res = evalTrad(w);
         withdrawnFromTraditional = w;
         traditionalBalance = Math.max(0, traditionalBalance - w);
-        extraOrdinaryTax = res.extraOrd;
-        capitalGainsTax += res.extraLtcg;
         earlyWithdrawalPenalty = res.penalty;
-        finalMarginalRate = res.newMargRate;
-        totalTaxableCapitalGains = res.newLtcgTaxable;
+        currentTaxState = res.nextState;
         neededFromAssets = Math.max(0, neededFromAssets - res.netCash);
       };
 
       // B. Conditional Strategy based on Penalty Avoidance
       if (params.avoidEarlyPenalty && age < 59.5) {
-        // Pull from Roth BEFORE Traditional to avoid 10% penalty
         if (neededFromAssets > 0.01 && rothBalance > 0) {
           const withdrawal = Math.min(rothBalance, neededFromAssets);
           withdrawnFromRoth += withdrawal;
           rothBalance -= withdrawal;
           neededFromAssets = Math.max(0, neededFromAssets - withdrawal);
         }
-
         executeTraditionalWithdrawal(0.1);
       } else {
-        // Standard Strategy: Traditional then Roth (or 59.5+)
         executeTraditionalWithdrawal(age < 59.5 ? 0.1 : 0);
-
         if (neededFromAssets > 0.01 && rothBalance > 0) {
           const withdrawal = Math.min(rothBalance, neededFromAssets);
           withdrawnFromRoth += withdrawal;
@@ -354,46 +389,61 @@ export function runSimulation(params: SimulationParams): SimulationResult {
         }
       }
     } else {
-      // Surplus: Order is Mega Backdoor Roth (working years, inflation-adjusted & capped at IRS 415(c) remaining space) -> Brokerage
+      // Surplus: Mega Backdoor Roth (working years up to 415(c) remaining room) -> Brokerage
       const surplus = netCashFlow;
       if (!isRetired && !isGapYear && income > 0) {
-        // Catch-up contributions sit above the 415(c) limit, so only base 402(g) deferrals reduce 415(c) Mega Backdoor room
         const base401kUsed = Math.min(actual401kContribution, irsLimits.base402g);
         const maxMegaBackdoorSpace = Math.max(0, irsLimits.total415c - base401kUsed);
         const targetMegaBackdoor = params.maxOutMegaBackdoorRoth
           ? maxMegaBackdoorSpace
           : Math.min(sanitize(params.megaBackdoorRothAmount) * inflationFactor, maxMegaBackdoorSpace);
         megaRothContribution = Math.min(surplus, Math.max(0, targetMegaBackdoor));
-        rothBalance += megaRothContribution;
       }
-      
+
       const remainingSurplus = surplus - megaRothContribution;
-      brokerageBalance += remainingSurplus;
+      const totalDividends = ordinaryDividends + qualifiedDividends;
+      // Reinvested dividends belong to existing brokerage capital (full price-growth parity);
+      // additional paycheck savings above dividends earn mid-year compounding.
+      retainedDividendSurplus = Math.min(remainingSurplus, totalDividends);
+      newBrokerageContribution = Math.max(0, remainingSurplus - retainedDividendSurplus);
       brokerageBasis += remainingSurplus;
     }
 
-    const totalTaxThisYear = ordinaryTax + extraOrdinaryTax + capitalGainsTax + earlyWithdrawalPenalty + dividendTax;
-    const grossIncomeForReporting = ordinaryGrossIncome + withdrawnFromTraditional + qualifiedDividends + realizedBrokerageGains;
+    const totalTaxThisYear = currentTaxState.totalTax + earlyWithdrawalPenalty + irmaaSurcharge;
+    const grossIncomeForReporting = currentTaxState.magi;
     const effectiveRate = grossIncomeForReporting > 0 ? (totalTaxThisYear / grossIncomeForReporting) * 100 : 0;
-    
+
     totalTaxPaid += totalTaxThisYear;
     totalRmdPaid += rmdAmount;
 
-    // 8. Apply Roth Conversion
-    traditionalBalance -= conversionAmount;
+    // 8. Complete Roth Conversion transfer (already deducted from Traditional in Step 5)
     rothBalance += conversionAmount;
 
     // 9. Apply Market Growth
-    // Brokerage price appreciation excludes dividend yield already paid into cash flow so total return equals marketGrowthRate across all accounts
-    const totalDividendYield = sanitize(params.qualifiedDividendRate) + sanitize(params.ordinaryDividendRate);
+    // Existing capital earns full annual return; brand-new current-year paycheck contributions earn half-year return (mid-year average).
+    const totalDividendYield = Math.max(0, sanitize(params.qualifiedDividendRate)) + Math.max(0, sanitize(params.ordinaryDividendRate));
     const brokeragePriceGrowthRate = Math.max(-0.99, (marketGrowthRate - totalDividendYield) / (1 + totalDividendYield));
-    brokerageBalance *= (1 + brokeragePriceGrowthRate);
-    // Basis does NOT increase with market growth
-    traditionalBalance *= (1 + marketGrowthRate);
-    rothBalance *= (1 + marketGrowthRate);
+    const halfYearGrowth = marketGrowthRate / 2;
+    const halfYearBrokeragePriceGrowth = brokeragePriceGrowthRate / 2;
+
+    brokerageBalance =
+      (brokerageBalance + retainedDividendSurplus) * (1 + brokeragePriceGrowthRate) +
+      newBrokerageContribution * (1 + halfYearBrokeragePriceGrowth);
+
+    traditionalBalance =
+      traditionalBalance * (1 + marketGrowthRate) +
+      actual401kContribution * (1 + halfYearGrowth);
+
+    rothBalance =
+      rothBalance * (1 + marketGrowthRate) +
+      megaRothContribution * (1 + halfYearGrowth);
+
     nqdcBalance = 0;
-    for (const tranche of nqdcTranches) {
-      tranche.balance *= (1 + marketGrowthRate);
+    for (let t = 0; t < nqdcTranches.length; t++) {
+      const tranche = nqdcTranches[t];
+      tranche.balance =
+        tranche.balance * (1 + marketGrowthRate) +
+        trancheNewDeferrals[t] * (1 + halfYearGrowth);
       nqdcBalance += tranche.balance;
     }
 
@@ -421,16 +471,22 @@ export function runSimulation(params: SimulationParams): SimulationResult {
       withdrawnFromTraditional,
       withdrawnFromRoth,
       earlyWithdrawalPenalty,
+      stateTaxPaid: currentTaxState.stateTax,
+      niitTaxPaid: currentTaxState.niitTax,
+      irmaaSurcharge,
+      irmaaLookbackMagi,
+      standardDeductionUsed: standardDeduction,
+      magi: currentTaxState.magi,
       isGapYear,
       isRetired,
       filingStatus,
       effectiveRate,
-      marginalRate: finalMarginalRate * 100,
+      marginalRate: currentTaxState.margRate * 100,
       inflationRef,
       purchasingPower,
-      ordinaryTaxPaid: ordinaryTax + extraOrdinaryTax,
-      capitalGainsTaxPaid: capitalGainsTax + dividendTax,
-      taxableCapitalGains: totalTaxableCapitalGains,
+      ordinaryTaxPaid: currentTaxState.ordTax,
+      capitalGainsTaxPaid: currentTaxState.ltcgTax,
+      taxableCapitalGains: currentTaxState.ltcgTaxable,
       dividendTaxPaid: dividendTax,
       qualifiedDividends,
       ordinaryDividends,
@@ -464,7 +520,7 @@ function calculateTaxableSS(ssIncome: number, otherIncome: number, status: 'MFJ'
   return Math.min(ssIncome * 0.85, baseTaxable + extraTaxable);
 }
 
-export function calculateTax(taxableIncome: number, status: 'MFJ' | 'Single', inflationFactor: number): { tax: number, marginalRate: number } {
+export function calculateTax(taxableIncome: number, status: 'MFJ' | 'Single', inflationFactor: number): { tax: number; marginalRate: number } {
   const brackets = TAX_BRACKETS[status];
   let tax = 0;
   let marginalRate = 0;
@@ -497,8 +553,6 @@ function calculateCapitalGainsTax(ordinaryTaxableIncome: number, capitalGains: n
     const bracketThreshold = current.threshold * inflationFactor;
     const nextThreshold = next ? next.threshold * inflationFactor : Infinity;
 
-    // Portion of capital gains that falls into this bracket
-    // It must be above the current threshold AND above ordinary income
     const bracketStart = Math.max(bracketThreshold, ordinaryTaxableIncome);
     const bracketEnd = Math.max(bracketStart, Math.min(nextThreshold, totalIncome));
 
@@ -508,4 +562,28 @@ function calculateCapitalGainsTax(ordinaryTaxableIncome: number, capitalGains: n
     }
   }
   return tax;
+}
+
+export function calculateNiit(netInvestmentIncome: number, magi: number, status: FilingStatus): number {
+  if (netInvestmentIncome <= 0) return 0;
+  const threshold = NIIT_THRESHOLDS[status] || NIIT_THRESHOLDS.MFJ;
+  const excessMagi = Math.max(0, magi - threshold);
+  return Math.min(netInvestmentIncome, excessMagi) * NIIT_RATE;
+}
+
+export function calculateIrmaa(lookbackMagi: number, status: FilingStatus, inflationFactor: number): number {
+  if (lookbackMagi <= 0) return 0;
+  const tiers = IRMAA_BRACKETS_2026[status] || IRMAA_BRACKETS_2026.MFJ;
+  const enrollees = status === 'MFJ' ? 2 : 1;
+
+  for (let i = tiers.length - 1; i >= 1; i--) {
+    const tier = tiers[i];
+    const indexedThreshold = tier.threshold * inflationFactor;
+    const isTopTier = i === tiers.length - 1;
+    const meetsTier = isTopTier ? lookbackMagi >= indexedThreshold : lookbackMagi > indexedThreshold;
+    if (meetsTier) {
+      return (tier.partBMonthly + tier.partDMonthly) * 12 * enrollees * inflationFactor;
+    }
+  }
+  return 0;
 }

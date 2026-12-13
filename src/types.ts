@@ -45,6 +45,10 @@ export interface SimulationParams {
   megaBackdoorRothAmount: number;
   maxOutTraditional401k: boolean;
   maxOutMegaBackdoorRoth: boolean;
+  workingStateTaxRate: number; // Effective state income tax rate during working years (e.g., 0.05 for 5%)
+  retirementStateTaxRate: number; // Effective state income tax rate during retirement (e.g., 0 for no-tax state)
+  exemptSocialSecurityFromStateTax: boolean; // Whether Social Security is exempt from state tax
+  enableIrmaa: boolean; // Whether to model 2-year MAGI lookback Medicare Part B & D IRMAA surcharges at age 65+
   nqdcPlans: NqdcElection[];
   events: OneTimeEvent[];
 }
@@ -69,6 +73,12 @@ export interface YearData {
   withdrawnFromTraditional: number;
   withdrawnFromRoth: number;
   earlyWithdrawalPenalty: number;
+  stateTaxPaid: number;
+  niitTaxPaid: number;
+  irmaaSurcharge: number;
+  irmaaLookbackMagi: number;
+  standardDeductionUsed: number;
+  magi: number;
   isGapYear: boolean;
   isRetired: boolean;
   filingStatus: FilingStatus;
