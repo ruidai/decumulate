@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { runSimulation, calculateTax, calculateNiit, calculateIrmaa, getStandardDeduction } from '../src/lib/simulation';
+import { findOptimalRothConversion } from '../src/lib/rothOptimizer';
 import { DEFAULT_PARAMS } from '../src/constants';
 import { SimulationParams } from '../src/types';
 
@@ -147,11 +148,45 @@ function verifyScenarioInvariants(name: string, params: SimulationParams) {
   assertClose(calculateTax(50400, 'Single', 1).tax, 5800, 0.01, '2026 Single 12% bracket');
 }
 
-// Test 3: Statutory 3.8% NIIT & Official 2026 CMS Medicare IRMAA
+// Test 3: Statutory 3.8% NIIT (unindexed) & Official 2026 CMS Medicare IRMAA (indexed)
 {
   assert.equal(calculateNiit(30000, 250000, 'MFJ'), 0);
   assertClose(calculateNiit(30000, 260000, 'MFJ'), 380, 0.01, 'NIIT partial excess');
   assertClose(calculateNiit(30000, 350000, 'MFJ'), 1140, 0.01, 'NIIT capped by NII');
+
+  // Verify NIIT threshold does NOT adjust for inflation in future decades
+  const niitSim = runSimulation({
+    ...DEFAULT_PARAMS,
+    filingStatus: 'MFJ',
+    currentAge: 45,
+    retirementAge: 75,
+    currentIncome: 160000, // Grows above fixed $250k nominal by age 65 at 3% inflation
+    annualSpending: 60000,
+    ssAnnualBenefit: 0,
+    currentBrokerageBalance: 200000,
+    currentBrokerageBasis: 200000,
+    currentTraditionalBalance: 0,
+    currentRothBalance: 0,
+    maxOutTraditional401k: false,
+    traditional401kContribution: 0,
+    maxOutMegaBackdoorRoth: false,
+    megaBackdoorRothAmount: 0,
+    marketGrowthRate: 0.04,
+    qualifiedDividendRate: 0.02,
+    ordinaryDividendRate: 0,
+    inflationRate: 0.03,
+    enableIrmaa: false,
+    nqdcPlans: [],
+    events: [],
+  });
+  const age45 = niitSim.years.find((y) => y.age === 45)!;
+  const age65 = niitSim.years.find((y) => y.age === 65)!;
+  assert.equal(age45.niitTaxPaid, 0, 'No NIIT when MAGI is below $250k nominal');
+  assert.ok(
+    age65.magi > 250000 && age65.magi < 250000 * Math.pow(1.03, 20),
+    'Age 65 MAGI sits between fixed $250k and inflation-adjusted $250k'
+  );
+  assert.ok(age65.niitTaxPaid > 0, 'NIIT must trigger on nominal MAGI > $250k (unindexed by statute)');
 
   assert.equal(calculateIrmaa(218000, 'MFJ', 1), 0);
   assertClose(calculateIrmaa(218001, 'MFJ', 1), 2296.8, 0.01, '2026 CMS IRMAA MFJ Tier 1');
@@ -235,4 +270,64 @@ verifyScenarioInvariants('Early Retirement Single Filer w/ Penalty Avoidance', {
   events: [],
 });
 
-console.log('ALL FINANCIAL INVARIANT TESTS PASSED (5 suites, 100% conservation verified).');
+// Test 6: Roth Conversion Optimizer (finds positive-arbitrage strategy & recommends skipping when harmful)
+{
+  const winResult = findOptimalRothConversion(
+    {
+      ...DEFAULT_PARAMS,
+      currentTraditionalBalance: 2_500_000,
+      currentBrokerageBalance: 2_000_000,
+      currentBrokerageBasis: 2_000_000,
+      retirementAge: 55,
+      annualSpending: 120_000,
+      events: [],
+    },
+    95,
+    250_000,
+    'Single'
+  );
+  assert.equal(winResult.status, 'found', 'Optimizer should find winning conversion strategy');
+  assert.ok(winResult.gainVsBaseline > 100_000, 'Winning strategy should materially increase Net to Heirs');
+  assert.ok(winResult.recommended.netToHeirs > winResult.baseline.netToHeirs);
+
+  const skipZeroTrad = findOptimalRothConversion(
+    {
+      ...DEFAULT_PARAMS,
+      currentTraditionalBalance: 0,
+      traditional401kContribution: 0,
+      maxOutTraditional401k: false,
+      events: [],
+    },
+    90,
+    180_000,
+    'Single'
+  );
+  assert.equal(skipZeroTrad.status, 'skip', 'Optimizer should skip when Traditional balance is $0');
+
+  const skipLowHeirLowBasis = findOptimalRothConversion(
+    {
+      ...DEFAULT_PARAMS,
+      currentAge: 50,
+      retirementAge: 55,
+      filingStatus: 'MFJ',
+      currentBrokerageBalance: 4_000_000,
+      currentBrokerageBasis: 400_000,
+      currentTraditionalBalance: 250_000,
+      currentRothBalance: 200_000,
+      annualSpending: 220_000,
+      qualifiedDividendRate: 0.01,
+      ordinaryDividendRate: 0,
+      workingStateTaxRate: 0.09,
+      retirementStateTaxRate: 0.09,
+      nqdcPlans: [],
+      events: [],
+    },
+    85,
+    0,
+    'MFJ'
+  );
+  assert.equal(skipLowHeirLowBasis.status, 'skip', 'Optimizer should recommend skipping when conversions fail tax arbitrage');
+  assert.ok(skipLowHeirLowBasis.reasons.length >= 1, 'Skip recommendation must explain why');
+}
+
+console.log('ALL FINANCIAL INVARIANT TESTS PASSED (6 suites, 100% conservation verified).');

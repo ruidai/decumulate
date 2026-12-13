@@ -534,10 +534,10 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                 </div>
                 <div className="md:col-span-7 md:border-l md:border-[#141414]/8 md:pl-6 space-y-2 text-xs text-[#141414]/65 leading-relaxed">
                   <p>
-                    <strong className="text-[#141414]">Not Inflation-Indexed:</strong> By federal statute, the $250,000 MFJ and $200,000 Single thresholds remain fixed in nominal dollars—making NIIT increasingly relevant in later decades.
+                    <strong className="text-[#141414]">Not Inflation-Indexed (IRC §1411(b)):</strong> Unlike federal tax brackets and IRMAA, individual thresholds ($250,000 MFJ / $200,000 Single) have been frozen in nominal dollars since 2013 (only estates &amp; trusts are indexed). At {(params.inflationRate * 100).toFixed(1)}% inflation, {formatCurrency(niitThreshold)} shrinks to <strong className="text-[#141414] tabular-nums">{formatCurrency(niitThreshold / Math.pow(1 + params.inflationRate, 20))}</strong> in today&rsquo;s purchasing power in 20 years.
                   </p>
                   <p>
-                    <strong className="text-[#141414]">Stacking Interaction:</strong> Traditional withdrawals, RMDs, Roth conversions, and NQDC distributions are exempt from NII directly, <em>but</em> they raise MAGI and can push existing brokerage dividends and capital gains over the NIIT threshold.
+                    <strong className="text-[#141414]">Stacking Interaction:</strong> Traditional withdrawals, RMDs, Roth conversions, and NQDC payouts are excluded from NII directly, <em>but</em> they raise MAGI and can push existing brokerage dividends and capital gains over the fixed NIIT threshold.
                   </p>
                 </div>
               </div>

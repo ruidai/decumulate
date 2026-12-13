@@ -599,7 +599,7 @@ export const EducationPage: React.FC<EducationPageProps> = ({
                 Layer 2 · LTCG &amp; Qualified Dividends (Stacked on Top)
               </div>
               <p className="text-[13px] text-[#141414]/65 leading-relaxed">
-                Realized brokerage gains and qualified dividends start filling brackets where taxable ordinary income ends—taxed at 0%, 15%, or 20%.
+                Realized brokerage gains and qualified dividends start filling brackets where taxable ordinary income ends—taxed at 0%, 15%, or 20%, plus a 3.8% NIIT surtax if MAGI exceeds {params.filingStatus === 'MFJ' ? '$250k' : '$200k'} (fixed by law, never inflation-adjusted).
               </p>
               <div className="pt-2 text-xs text-[#141414]/55 tabular-nums">
                 2026 {params.filingStatus} 0% ceiling: <strong className="text-[#141414]">{formatCurrency(ltcg[1].threshold)}</strong> · 20% starts at <strong className="text-[#141414]">{formatCurrency(ltcg[2].threshold)}</strong>

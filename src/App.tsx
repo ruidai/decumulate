@@ -16,14 +16,17 @@ import { motion, AnimatePresence } from 'motion/react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
-import { SimulationParams, SimulationResult, YearData, OneTimeEvent, NqdcElection, NqdcDistributionSchedule } from './types';
+import { FilingStatus, SimulationParams, SimulationResult, YearData, OneTimeEvent, NqdcElection, NqdcDistributionSchedule } from './types';
 import { DEFAULT_PARAMS, TAX_BRACKETS, STANDARD_DEDUCTION } from './constants';
 import { runSimulation, getIrs401kLimits } from './lib/simulation';
 import { computeYearCashFlow, getPlainEnglishTaxInsight, formatTaxRate } from './lib/yearMetrics';
+import { computeLegacyValuation } from './lib/legacy';
+import { findOptimalRothConversion, RothOptimizationResult } from './lib/rothOptimizer';
 import { EducationPage } from './components/EducationPage';
 import { MethodologyPage } from './components/MethodologyPage';
 import { LegacyPage } from './components/LegacyPage';
 import { EventModal } from './components/EventModal';
+import { RothOptimizerModal } from './components/RothOptimizerModal';
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -550,10 +553,18 @@ export default function App() {
     }
     return 100000;
   });
+  const [heirFilingStatus, setHeirFilingStatus] = useState<FilingStatus>(() => {
+    const urlParams = new URLSearchParams(window.location.search);
+    const val = urlParams.get('heirFiling');
+    if (val === 'Single' || val === 'MFJ') return val;
+    return 'Single';
+  });
   const [carouselIndex, setCarouselIndex] = useState(0);
   const [hoveredData, setHoveredData] = useState<any>(null);
   const [lockedAge, setLockedAge] = useState<number | null>(null);
   const [editingEvent, setEditingEvent] = useState<{ age: number } | null>(null);
+  const [optimizerResult, setOptimizerResult] = useState<RothOptimizationResult | null>(null);
+  const [isOptimizing, setIsOptimizing] = useState(false);
   const [windowWidth, setWindowWidth] = useState(typeof window !== 'undefined' ? window.innerWidth : 1200);
   const [mobileAgeLimit, setMobileAgeLimit] = useState<number>(85);
   const [isChartsExpanded, setIsChartsExpanded] = useState<boolean>(false);
@@ -721,10 +732,58 @@ export default function App() {
     });
     urlParams.set('legacyAge', String(legacyAge));
     urlParams.set('heirBaseIncome', String(heirBaseIncome));
+    urlParams.set('heirFiling', heirFilingStatus);
     urlParams.set('tab', activeTab);
     const newUrl = `${window.location.pathname}?${urlParams.toString()}`;
     window.history.replaceState(null, '', newUrl);
-  }, [params, activeTab, legacyAge, heirBaseIncome]);
+  }, [params, activeTab, legacyAge, heirBaseIncome, heirFilingStatus]);
+
+  const legacyValuation = useMemo(
+    () => computeLegacyValuation(results.years, legacyAge, heirBaseIncome, heirFilingStatus),
+    [results.years, legacyAge, heirBaseIncome, heirFilingStatus]
+  );
+
+  const handleRunOptimizer = () => {
+    if (isOptimizing) return;
+    setIsOptimizing(true);
+    window.setTimeout(() => {
+      const result = findOptimalRothConversion(
+        params,
+        legacyAge,
+        heirBaseIncome,
+        heirFilingStatus
+      );
+      setOptimizerResult(result);
+      setIsOptimizing(false);
+    }, 20);
+  };
+
+  const handleApplyOptimizedStrategy = () => {
+    if (!optimizerResult || optimizerResult.status !== 'found') return;
+    const rec = optimizerResult.recommended;
+    setParams((prev) => ({
+      ...prev,
+      enableGapYear: true,
+      gapYearStartAge: rec.startAge,
+      gapYearDuration: rec.duration,
+      gapYearIncome: rec.gapYearIncome,
+      annualRothConversion: rec.annualConversion,
+    }));
+    setOptimizerResult(null);
+  };
+
+  const handleDisableConversions = () => {
+    const hasPreRetirementSabbatical =
+      params.enableGapYear &&
+      params.gapYearStartAge < params.retirementAge &&
+      params.gapYearDuration > 0;
+    setParams((prev) => ({
+      ...prev,
+      enableGapYear: hasPreRetirementSabbatical ? prev.enableGapYear : false,
+      annualRothConversion: 0,
+    }));
+    setOptimizerResult(null);
+  };
 
   const firstPenaltyAge = useMemo(() => results.years.find(y => y.earlyWithdrawalPenalty > 0)?.age, [results]);
 
@@ -1365,6 +1424,15 @@ export default function App() {
                 label="Annual Roth Conversion"
               />
             </div>
+            <button
+              type="button"
+              onClick={handleRunOptimizer}
+              disabled={isOptimizing}
+              className="mt-4 w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-[#141414] text-white text-xs font-semibold hover:bg-[#141414]/90 disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              <Calculator className="w-3.5 h-3.5" />
+              {isOptimizing ? 'Analyzing scenarios…' : 'Find Optimal Conversion'}
+            </button>
           </section>
 
           <section>
@@ -1890,14 +1958,21 @@ export default function App() {
             <div className="hidden md:block space-y-8">
               {/* Key Metrics */}
             <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
-              <div className="bg-white p-6 rounded-2xl border border-[#141414]/5 shadow-sm">
-                <div className="flex items-center gap-2 text-[#141414]/50 mb-2">
-                  <Calendar className="w-4 h-4" />
-                  <span className="text-xs font-bold uppercase tracking-widest">Timeline</span>
+              <button
+                type="button"
+                onClick={() => setActiveTab('legacy')}
+                className="bg-white p-6 rounded-2xl border border-[#141414]/5 shadow-sm text-left w-full group cursor-pointer hover:border-[#141414]/20 hover:shadow-md transition-all"
+              >
+                <div className="flex items-center justify-between text-[#141414]/50 mb-2">
+                  <div className="flex items-center gap-2">
+                    <Heart className="w-4 h-4 text-[#0F766E]" />
+                    <span className="text-xs font-bold uppercase tracking-widest">Net to Heirs</span>
+                  </div>
+                  <ArrowRight className="w-3.5 h-3.5 text-[#141414]/30 group-hover:text-[#141414] group-hover:translate-x-0.5 transition-all" />
                 </div>
-                <div className="text-2xl font-bold">{73 - params.currentAge} Years</div>
-                <p className="text-xs text-[#141414]/40 mt-1">Until RMD age (73)</p>
-              </div>
+                <div className="text-2xl font-bold text-[#0F766E] tabular-nums">{formatCurrency(legacyValuation.netToHeirs)}</div>
+                <p className="text-xs text-[#141414]/45 mt-1">After-tax at age {legacyValuation.targetYear.age} · Open Legacy</p>
+              </button>
               <div className="bg-white p-6 rounded-2xl border border-[#141414]/5 shadow-sm">
                 <div className="flex items-center gap-2 text-[#141414]/50 mb-2">
                   <ShieldAlert className="w-4 h-4" />
@@ -2350,7 +2425,7 @@ export default function App() {
                               </div>
                               {hoveredData.niitTaxPaid > 0 && (
                                 <div className="flex justify-between items-center text-[11px]">
-                                  <AppTooltip content="3.8% Net Investment Income Tax (IRC §1411) on dividends & realized capital gains above the unindexed MAGI threshold ($250k MFJ / $200k Single).">
+                                  <AppTooltip content={`3.8% IRS Net Investment Income Tax (IRC §1411) on dividends & realized gains when MAGI exceeds ${hoveredData.filingStatus === 'MFJ' ? '$250,000' : '$200,000'}. By law, this limit is fixed in nominal dollars and never adjusts for inflation.`}>
                                     <span className="text-[#4F46E5] font-bold uppercase tracking-tight cursor-help border-b border-dotted border-[#4F46E5]/30">3.8% NIIT Surtax</span>
                                   </AppTooltip>
                                   <span className="font-bold text-[#4F46E5]">{formatCurrency(hoveredData.niitTaxPaid)}</span>
@@ -2730,6 +2805,8 @@ export default function App() {
               setLegacyAge={setLegacyAge}
               heirBaseIncome={heirBaseIncome}
               setHeirBaseIncome={setHeirBaseIncome}
+              heirFilingStatus={heirFilingStatus}
+              setHeirFilingStatus={setHeirFilingStatus}
               hasNqdc={hasNqdc}
               onNavigateTab={(tab) => setActiveTab(tab)}
             />
@@ -2848,6 +2925,21 @@ export default function App() {
           </button>
         </div>
       </div>
+
+      <AnimatePresence>
+        {optimizerResult && (
+          <RothOptimizerModal
+            result={optimizerResult}
+            onApplyRecommended={handleApplyOptimizedStrategy}
+            onDisableConversions={handleDisableConversions}
+            onOpenLegacy={() => {
+              setOptimizerResult(null);
+              setActiveTab('legacy');
+            }}
+            onClose={() => setOptimizerResult(null)}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }

@@ -70,7 +70,7 @@ export function getPlainEnglishTaxInsight(
     const threshold = data.filingStatus === 'MFJ' ? '$250k' : '$200k';
     return {
       tone: 'neutral',
-      message: `3.8% NIIT surtax: your total income (${formatCurrency(data.magi)}) exceeded the ${threshold} threshold, adding ${formatCurrency(data.niitTaxPaid)} on investment gains and dividends.`,
+      message: `3.8% NIIT surtax: your ${formatCurrency(data.magi)} MAGI exceeded the fixed ${threshold} IRS limit (never adjusted for inflation), adding ${formatCurrency(data.niitTaxPaid)} on investment gains and dividends.`,
     };
   }
   if (data.capitalGainsTaxPaid === 0 && data.taxableCapitalGains > 0) {
