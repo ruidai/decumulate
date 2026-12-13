@@ -1,4 +1,13 @@
 export type FilingStatus = 'MFJ' | 'Single';
+export type NqdcDistributionSchedule = 'lump_sum' | '5_year' | '10_year';
+
+export interface NqdcElection {
+  id: string;
+  contribution: number; // One-time pre-tax deferral amount for this election
+  contributionAge: number; // Age when this deferral is deducted from W-2 income
+  vestingAge: number; // Age when vesting/distribution begins (min max(currentAge + 5, contributionAge + 1))
+  distributionSchedule: NqdcDistributionSchedule;
+}
 
 export interface OneTimeEvent {
   id: string;
@@ -33,6 +42,9 @@ export interface SimulationParams {
   ordinaryDividendRate: number; // Annual yield of ordinary dividends
   traditional401kContribution: number;
   megaBackdoorRothAmount: number;
+  maxOutTraditional401k: boolean;
+  maxOutMegaBackdoorRoth: boolean;
+  nqdcPlans: NqdcElection[];
   events: OneTimeEvent[];
 }
 
@@ -42,6 +54,7 @@ export interface YearData {
   brokerageBalance: number;
   traditionalBalance: number;
   rothBalance: number;
+  nqdcBalance: number;
   income: number;
   spending: number;
   taxPaid: number;
@@ -70,6 +83,8 @@ export interface YearData {
   isConverting: boolean;
   traditional401kContribution: number;
   megaRothContribution: number;
+  nqdcContribution: number;
+  nqdcDistribution: number;
   events: OneTimeEvent[];
 }
 

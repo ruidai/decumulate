@@ -16,9 +16,9 @@ import { motion, AnimatePresence } from 'motion/react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
-import { SimulationParams, SimulationResult, YearData, OneTimeEvent } from './types';
+import { SimulationParams, SimulationResult, YearData, OneTimeEvent, NqdcElection, NqdcDistributionSchedule } from './types';
 import { DEFAULT_PARAMS, TAX_BRACKETS, STANDARD_DEDUCTION } from './constants';
-import { runSimulation, calculateTax } from './lib/simulation';
+import { runSimulation, calculateTax, getIrs401kLimits } from './lib/simulation';
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -30,7 +30,7 @@ const formatCurrency = (value: number) =>
 const TooltipPortal = ({ content, targetRect }: { content: string, targetRect: DOMRect }) => {
   return createPortal(
     <div 
-      className="fixed z-[9999] px-3 py-2 bg-[#141414] text-white text-[10px] rounded-lg shadow-2xl pointer-events-none transform -translate-x-1/2 -translate-y-full mb-2 w-48 text-center leading-tight border border-white/10"
+      className="fixed z-[9999] px-3 py-2 bg-[#141414] text-white text-[10px] rounded-lg shadow-2xl pointer-events-none transform -translate-x-1/2 -translate-y-full mb-2 w-60 text-center leading-snug border border-white/10"
       style={{ 
         left: targetRect.left + targetRect.width / 2, 
         top: targetRect.top - 4
@@ -42,7 +42,13 @@ const TooltipPortal = ({ content, targetRect }: { content: string, targetRect: D
   );
 };
 
-const AppTooltip = ({ content, children }: { content: string, children: React.ReactNode }) => {
+const formatAxisCurrency = (v: number) => {
+  if (v === 0) return '$0';
+  if (Math.abs(v) >= 1_000_000) return `$${+(v / 1_000_000).toFixed(1)}M`;
+  return `$${Math.round(v / 1_000)}k`;
+};
+
+const AppTooltip = ({ content, children, className }: { content: string, children: React.ReactNode, className?: string }) => {
   const [show, setShow] = useState(false);
   const [rect, setRect] = useState<DOMRect | null>(null);
   const ref = useRef<HTMLDivElement>(null);
@@ -59,7 +65,7 @@ const AppTooltip = ({ content, children }: { content: string, children: React.Re
       ref={ref}
       onMouseEnter={handleEnter}
       onMouseLeave={() => setShow(false)}
-      className="inline-flex items-center"
+      className={cn("inline-flex items-center", className)}
     >
       {children}
       {show && rect && <TooltipPortal content={content} targetRect={rect} />}
@@ -75,6 +81,8 @@ const NumericInput = ({
   prefix = "$",
   indicatorColor,
   indicatorStyle = "solid",
+  disabled = false,
+  headerAction,
   className = "" 
 }: { 
   value: number, 
@@ -84,6 +92,8 @@ const NumericInput = ({
   prefix?: string,
   indicatorColor?: string,
   indicatorStyle?: "solid" | "hollow",
+  disabled?: boolean,
+  headerAction?: React.ReactNode,
   className?: string
 }) => {
   const [inputValue, setInputValue] = useState("");
@@ -97,6 +107,7 @@ const NumericInput = ({
   }, [value, isFocused]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (disabled) return;
     const rawValue = e.target.value;
     
     // Update local string immediately so cursor doesn't jump
@@ -126,25 +137,28 @@ const NumericInput = ({
   return (
     <div className={className}>
       {label && (
-        <div className="flex items-center gap-1.5 mb-1">
-          {indicatorColor && (
-            <div 
-              className={cn(
-                "w-2.5 h-2.5 rounded-full shrink-0",
-                indicatorStyle === "hollow" ? "bg-transparent border-2 border-dotted" : ""
-              )}
-              style={{ 
-                backgroundColor: indicatorStyle === "solid" ? indicatorColor : undefined,
-                borderColor: indicatorColor
-              }}
-            />
-          )}
-          <label className="block text-xs font-medium">{label}</label>
-          {tooltip && (
-            <AppTooltip content={tooltip}>
-              <Info className="w-3 h-3 text-[#141414]/30 cursor-help" />
-            </AppTooltip>
-          )}
+        <div className="flex items-center justify-between gap-2 mb-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            {indicatorColor && (
+              <div 
+                className={cn(
+                  "w-2.5 h-2.5 rounded-full shrink-0",
+                  indicatorStyle === "hollow" ? "bg-transparent border-2 border-dotted" : ""
+                )}
+                style={{ 
+                  backgroundColor: indicatorStyle === "solid" ? indicatorColor : undefined,
+                  borderColor: indicatorColor
+                }}
+              />
+            )}
+            <label className="block text-xs font-medium">{label}</label>
+            {tooltip && (
+              <AppTooltip content={tooltip}>
+                <Info className="w-3 h-3 text-[#141414]/30 cursor-help shrink-0" />
+              </AppTooltip>
+            )}
+          </div>
+          {headerAction && <div className="shrink-0">{headerAction}</div>}
         </div>
       )}
       <div className="relative group">
@@ -156,12 +170,14 @@ const NumericInput = ({
         <input 
           type="text" 
           value={inputValue}
+          disabled={disabled}
           onFocus={handleFocus}
           onBlur={handleBlur}
           onChange={handleInputChange}
           className={cn(
-            "w-full bg-[#F5F5F4] border-none rounded-lg py-2 text-sm focus:ring-2 focus:ring-[#141414] transition-all",
-            prefix ? "pl-6 pr-3" : "px-3"
+            "w-full bg-[#F5F5F4] border-none rounded-lg py-2 text-sm tabular-nums focus:ring-2 focus:ring-[#141414] transition-all",
+            prefix ? "pl-6 pr-3" : "px-3",
+            disabled && "opacity-65 cursor-not-allowed text-[#141414]/60"
           )}
           placeholder="0"
         />
@@ -170,7 +186,38 @@ const NumericInput = ({
   );
 };
 
-const MobileDetailSection = ({ data }: { data: YearData | null }) => {
+const getGapFundingSources = (data: YearData, avoidEarlyPenalty: boolean) => {
+  const ordered = avoidEarlyPenalty && data.age < 59.5
+    ? [
+        { key: 'brokerage', label: 'Brokerage', amount: data.withdrawnFromBrokerage, color: '#6366F1' },
+        { key: 'roth', label: 'Roth', amount: data.withdrawnFromRoth, color: '#F27D26' },
+        { key: 'traditional', label: 'Traditional', amount: data.withdrawnFromTraditional, color: '#141414' },
+      ]
+    : [
+        { key: 'brokerage', label: 'Brokerage', amount: data.withdrawnFromBrokerage, color: '#6366F1' },
+        { key: 'traditional', label: 'Traditional', amount: data.withdrawnFromTraditional, color: '#141414' },
+        { key: 'roth', label: 'Roth', amount: data.withdrawnFromRoth, color: '#F27D26' },
+      ];
+  return ordered.filter((s) => Math.round(s.amount) > 0);
+};
+
+const MobileDetailSection = ({ data, enableNqdc, avoidEarlyPenalty }: { data: YearData | null; enableNqdc: boolean; avoidEarlyPenalty: boolean }) => {
+  const totalInflow = data
+    ? data.income +
+      data.rmdAmount +
+      (data.nqdcDistribution || 0) +
+      data.withdrawnFromTraditional +
+      data.ssIncome +
+      data.qualifiedDividends +
+      data.ordinaryDividends +
+      (data.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0)
+    : 0;
+  const totalNet = data ? totalInflow - data.spending - data.taxPaid : 0;
+  const liquidSurplus = data
+    ? totalNet - (data.traditional401kContribution || 0) - (data.nqdcContribution || 0)
+    : 0;
+  const showNqdc = enableNqdc || (data && data.nqdcBalance > 0);
+
   return (
     <div className="mt-2 pt-2 border-t border-[#141414]/5 h-[180px] shrink-0 overflow-y-auto scrollbar-thin flex flex-col">
       {data ? (
@@ -178,11 +225,11 @@ const MobileDetailSection = ({ data }: { data: YearData | null }) => {
           <div className="flex items-center justify-between">
             <div className="flex flex-col">
               <span className="text-[10px] font-bold uppercase tracking-widest text-[#141414]/40">Age {data.age}</span>
-              <span className="text-xs font-bold text-[#141414]">{data.year}</span>
+              <span className="text-xs font-bold text-[#141414] tabular-nums">{data.year}</span>
             </div>
             <div className="text-right">
               <span className="text-[10px] font-bold uppercase tracking-widest text-[#141414]/40">Total Assets</span>
-              <p className="text-xs font-bold text-[#F27D26]">{formatCurrency(data.totalBalance)}</p>
+              <p className="text-xs font-bold text-[#F27D26] tabular-nums">{formatCurrency(data.totalBalance)}</p>
             </div>
           </div>
 
@@ -192,46 +239,61 @@ const MobileDetailSection = ({ data }: { data: YearData | null }) => {
                 <div className="w-1.5 h-1.5 rounded-full bg-[#141414]" />
                 <p className="text-[8px] text-[#141414]/60 font-bold uppercase tracking-wider">Traditional</p>
               </div>
-              <p className="text-[11px] font-bold text-[#141414] truncate">{formatCurrency(data.traditionalBalance)}</p>
+              <p className="text-[11px] font-bold text-[#141414] truncate tabular-nums">{formatCurrency(data.traditionalBalance)}</p>
             </div>
             <div className="p-1.5 bg-[#F27D26]/5 rounded-lg overflow-hidden flex flex-col">
               <div className="flex items-center gap-1 mb-0.5">
                 <div className="w-1.5 h-1.5 rounded-full bg-[#F27D26]" />
                 <p className="text-[8px] text-[#F27D26]/80 font-bold uppercase tracking-wider">Roth</p>
               </div>
-              <p className="text-[11px] font-bold text-[#F27D26] truncate">{formatCurrency(data.rothBalance)}</p>
+              <p className="text-[11px] font-bold text-[#F27D26] truncate tabular-nums">{formatCurrency(data.rothBalance)}</p>
             </div>
             <div className="p-1.5 bg-[#6366F1]/5 rounded-lg overflow-hidden flex flex-col">
               <div className="flex items-center gap-1 mb-0.5">
                 <div className="w-1.5 h-1.5 rounded-full bg-[#6366F1]" />
                 <p className="text-[8px] text-[#6366F1]/80 font-bold uppercase tracking-wider">Brokerage</p>
               </div>
-              <p className="text-[11px] font-bold text-[#6366F1] truncate">{formatCurrency(data.brokerageBalance)}</p>
+              <p className="text-[11px] font-bold text-[#6366F1] truncate tabular-nums">{formatCurrency(data.brokerageBalance)}</p>
             </div>
-            <div className="p-1.5 bg-emerald-50 rounded-lg overflow-hidden flex flex-col border border-emerald-100">
+            {showNqdc && (
+              <div className="p-1.5 bg-[#0D9488]/5 rounded-lg overflow-hidden flex flex-col border border-[#0D9488]/15">
+                <div className="flex items-center gap-1 mb-0.5">
+                  <div className="w-1.5 h-1.5 rounded-full bg-[#0D9488]" />
+                  <p className="text-[8px] text-[#0D9488] font-bold uppercase tracking-wider">NQDC</p>
+                </div>
+                <p className="text-[11px] font-bold text-[#0D9488] truncate tabular-nums">{formatCurrency(data.nqdcBalance || 0)}</p>
+              </div>
+            )}
+            <div className={cn("p-1.5 bg-emerald-50 rounded-lg overflow-hidden flex flex-col border border-emerald-100", showNqdc && "col-span-2")}>
               <div className="flex items-center gap-1 mb-0.5">
                 <div className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
                 <p className="text-[8px] text-emerald-700 font-bold uppercase tracking-wider">Purchasing Power</p>
               </div>
-              <p className="text-[11px] font-bold text-emerald-700 truncate">{(data.purchasingPower * 100).toFixed(0)}% of Today</p>
+              <p className="text-[11px] font-bold text-emerald-700 truncate tabular-nums">{(data.purchasingPower * 100).toFixed(0)}% of Today</p>
             </div>
           </div>
 
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1.5 border-t border-[#141414]/5 text-[11px]">
             <div className="flex justify-between items-center">
               <span className="text-[#141414]/50">Income</span>
-              <span className="font-bold text-[#141414]">{formatCurrency(data.income + data.rmdAmount + data.withdrawnFromTraditional + data.ssIncome + data.qualifiedDividends + data.ordinaryDividends + (data.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0))}</span>
+              <span className="font-bold text-[#141414] tabular-nums">{formatCurrency(totalInflow)}</span>
             </div>
             <div className="flex justify-between items-center">
               <span className="text-[#141414]/50">Spending</span>
-              <span className="font-bold text-[#F27D26]">{formatCurrency(data.spending)}</span>
+              <span className="font-bold text-[#F27D26] tabular-nums">{formatCurrency(data.spending)}</span>
             </div>
+            {data.nqdcDistribution > 0 && (
+              <div className="flex justify-between items-center col-span-2 text-[#0D9488]">
+                <span className="font-medium">NQDC Payout (Ordinary)</span>
+                <span className="font-bold tabular-nums">{formatCurrency(data.nqdcDistribution)}</span>
+              </div>
+            )}
             <div className="flex flex-col gap-0.5 col-span-2">
               <div className="flex justify-between items-center">
                 <span className="text-[#141414]/50">Taxes & Penalties</span>
-                <span className="font-bold text-red-500">{formatCurrency(data.taxPaid)}</span>
+                <span className="font-bold text-red-500 tabular-nums">{formatCurrency(data.taxPaid)}</span>
               </div>
-              <div className="flex flex-wrap items-center gap-x-2 pl-1.5 opacity-80 text-[9px] font-medium text-[#141414]/60">
+              <div className="flex flex-wrap items-center gap-x-2 pl-1.5 opacity-80 text-[9px] font-medium text-[#141414]/60 tabular-nums">
                 <span>Ordinary: {formatCurrency(data.ordinaryTaxPaid)}</span>
                 {data.capitalGainsTaxPaid > 0 && <span>CapGains: {formatCurrency(data.capitalGainsTaxPaid)}</span>}
                 {data.earlyWithdrawalPenalty > 0 && (
@@ -244,17 +306,17 @@ const MobileDetailSection = ({ data }: { data: YearData | null }) => {
             </div>
             <div className="flex justify-between items-center col-span-2 py-0.5 bg-[#141414]/3 px-1 rounded">
               <span className="text-[#141414]/50 font-bold">Annual Cash Flow Net</span>
-              <span className={`font-bold ${data.income + data.rmdAmount + data.withdrawnFromTraditional + data.ssIncome + data.qualifiedDividends + data.ordinaryDividends + (data.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0) - data.spending - data.taxPaid >= 0 ? 'text-green-600' : 'text-red-500'}`}>
-                {formatCurrency(data.income + data.rmdAmount + data.withdrawnFromTraditional + data.ssIncome + data.qualifiedDividends + data.ordinaryDividends + (data.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0) - data.spending - data.taxPaid)}
+              <span className={`font-bold tabular-nums ${totalNet >= 0 ? 'text-green-600' : 'text-red-500'}`}>
+                {formatCurrency(totalNet)}
               </span>
             </div>
             <div className="flex justify-between items-center">
               <span className="text-[#141414]/40 italic">Effective Rate</span>
-              <span className="font-bold text-[#141414]/70">{data.effectiveRate.toFixed(1)}%</span>
+              <span className="font-bold text-[#141414]/70 tabular-nums">{data.effectiveRate.toFixed(1)}%</span>
             </div>
             <div className="flex justify-between items-center">
               <span className="text-[#141414]/40 italic">Marginal Rate</span>
-              <span className="font-bold text-[#141414]/70">{data.marginalRate.toFixed(0)}%</span>
+              <span className="font-bold text-[#141414]/70 tabular-nums">{data.marginalRate.toFixed(0)}%</span>
             </div>
           </div>
 
@@ -267,7 +329,7 @@ const MobileDetailSection = ({ data }: { data: YearData | null }) => {
                     {e.type === 'expense' ? <ArrowDownToLine className="w-2.5 h-2.5 text-red-500" /> : <Zap className="w-2.5 h-2.5 text-green-600" />}
                     <span className="font-bold truncate max-w-[120px]">{e.name}</span>
                   </div>
-                  <span className={cn("font-bold", e.amount < 0 ? "text-red-500" : "text-green-600")}>
+                  <span className={cn("font-bold tabular-nums", e.amount < 0 ? "text-red-500" : "text-green-600")}>
                     {formatCurrency(Math.abs(e.amount))}
                   </span>
                 </div>
@@ -279,36 +341,62 @@ const MobileDetailSection = ({ data }: { data: YearData | null }) => {
             {data.traditional401kContribution > 0 && (
               <div className="flex justify-between items-center text-[#141414]/50">
                 <span>Trad. 401k Contribution</span>
-                <span className="font-bold">{formatCurrency(data.traditional401kContribution)}</span>
+                <span className="font-bold tabular-nums">{formatCurrency(data.traditional401kContribution)}</span>
+              </div>
+            )}
+            {data.nqdcContribution > 0 && (
+              <div className="flex justify-between items-center text-[#0D9488]">
+                <span>NQDC Deferral (Pre-Tax)</span>
+                <span className="font-bold tabular-nums">{formatCurrency(data.nqdcContribution)}</span>
               </div>
             )}
             {data.megaRothContribution > 0 && (
               <div className="flex justify-between items-center text-[#F27D26]/70">
                 <span>Mega Backdoor Roth</span>
-                <span className="font-bold">{formatCurrency(data.megaRothContribution)}</span>
+                <span className="font-bold tabular-nums">{formatCurrency(data.megaRothContribution)}</span>
               </div>
             )}
             {(() => {
-              const netSavings = data.income + data.rmdAmount + data.withdrawnFromTraditional + data.ssIncome + data.qualifiedDividends + data.ordinaryDividends + (data.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0) - data.spending - data.taxPaid;
-              const brokerageSurplus = Math.max(0, netSavings - (data.megaRothContribution || 0));
-              
-              if (netSavings >= 0) {
-                return brokerageSurplus > 0 ? (
-                  <div className="flex justify-between items-center text-[#6366F1]/70">
-                    <span>Brokerage Investment</span>
-                    <span className="font-bold">{formatCurrency(brokerageSurplus)}</span>
-                  </div>
-                ) : null;
-              }
-              
+              const brokerageSurplus = Math.max(0, liquidSurplus - (data.megaRothContribution || 0));
+              const fundingSources = getGapFundingSources(data, avoidEarlyPenalty);
+              const totalFunded = fundingSources.reduce((acc, s) => acc + s.amount, 0);
+              const hasWithdrawals = fundingSources.length > 0;
+
               return (
-                <p className="text-[#141414]/40 italic leading-tight mt-0.5">
-                  Gap funded via: {[
-                    data.withdrawnFromBrokerage > 0 ? "Brokerage" : null,
-                    data.withdrawnFromTraditional > 0 ? "Traditional" : null,
-                    data.withdrawnFromRoth > 0 ? "Roth" : null
-                  ].filter(Boolean).join(" → ")}
-                </p>
+                <>
+                  {brokerageSurplus > 0 && !hasWithdrawals && (
+                    <div className="flex justify-between items-center text-[#6366F1]/70">
+                      <span>Brokerage Investment</span>
+                      <span className="font-bold tabular-nums">{formatCurrency(brokerageSurplus)}</span>
+                    </div>
+                  )}
+                  {hasWithdrawals && (
+                    <div className="space-y-1 pt-1">
+                      <div className="flex justify-between items-center text-[10px] font-bold text-[#141414]">
+                        <span>Gap Funded</span>
+                        <span className="tabular-nums">{formatCurrency(totalFunded)}</span>
+                      </div>
+                      {fundingSources.map((source, idx) => (
+                        <div
+                          key={source.key}
+                          className="flex justify-between items-center text-[10px]"
+                          style={{ color: source.color }}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="w-3 h-3 rounded-full text-[8px] font-bold text-white flex items-center justify-center shrink-0 tabular-nums"
+                              style={{ backgroundColor: source.color }}
+                            >
+                              {idx + 1}
+                            </span>
+                            <span className="font-medium truncate">{source.label}</span>
+                          </div>
+                          <span className="font-bold tabular-nums shrink-0">{formatCurrency(source.amount)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
               );
             })()}
           </div>
@@ -329,34 +417,110 @@ const MobileDetailSection = ({ data }: { data: YearData | null }) => {
 export default function App() {
   const [params, setParams] = useState<SimulationParams>(() => {
     const urlParams = new URLSearchParams(window.location.search);
-    const initialParams = { ...DEFAULT_PARAMS, events: [] };
+    const initialParams: SimulationParams = { ...DEFAULT_PARAMS, nqdcPlans: [], events: [] };
     
-    Object.keys(DEFAULT_PARAMS).forEach((key) => {
+    (Object.keys(DEFAULT_PARAMS) as Array<keyof typeof DEFAULT_PARAMS>).forEach((key) => {
+      if (key === 'nqdcPlans') return;
       const val = urlParams.get(key);
       if (val !== null) {
-        if (key === 'events') {
-          try {
-            initialParams.events = JSON.parse(decodeURIComponent(val));
-          } catch (e) {
-            initialParams.events = [];
-          }
-          return;
-        }
-        const defaultValue = DEFAULT_PARAMS[key as keyof SimulationParams];
+        const defaultValue = DEFAULT_PARAMS[key];
         if (typeof defaultValue === 'number') {
           const parsed = parseFloat(val);
-          if (!isNaN(parsed)) {
+          if (!isNaN(parsed) && Number.isFinite(parsed)) {
             (initialParams as any)[key] = parsed;
           }
         } else if (typeof defaultValue === 'boolean') {
           (initialParams as any)[key] = val === 'true';
+        } else if (key === 'filingStatus') {
+          if (val === 'MFJ' || val === 'Single') {
+            initialParams.filingStatus = val;
+          }
         } else {
           (initialParams as any)[key] = val;
         }
       }
     });
+
+    const isValidSchedule = (s: unknown): s is NqdcDistributionSchedule =>
+      s === 'lump_sum' || s === '5_year' || s === '10_year';
+
+    const nqdcPlansParam = urlParams.get('nqdcPlans');
+    if (nqdcPlansParam !== null) {
+      let parsedPlans: unknown = null;
+      try {
+        parsedPlans = JSON.parse(nqdcPlansParam);
+      } catch {
+        try {
+          parsedPlans = JSON.parse(decodeURIComponent(nqdcPlansParam));
+        } catch {
+          parsedPlans = null;
+        }
+      }
+      if (Array.isArray(parsedPlans)) {
+        initialParams.nqdcPlans = parsedPlans
+          .filter((item): item is Record<string, any> => item !== null && typeof item === 'object')
+          .map((item, idx) => {
+            const contrib = typeof item.contribution === 'number' && Number.isFinite(item.contribution) ? Math.max(0, item.contribution) : 0;
+            const contribAge = typeof item.contributionAge === 'number' && Number.isFinite(item.contributionAge)
+              ? Math.max(initialParams.currentAge, Math.min(94, Math.round(item.contributionAge)))
+              : initialParams.currentAge;
+            const minVest = Math.max(initialParams.currentAge + 5, contribAge + 1);
+            const vestAge = typeof item.vestingAge === 'number' && Number.isFinite(item.vestingAge)
+              ? Math.max(minVest, Math.min(100, Math.round(item.vestingAge)))
+              : minVest;
+            return {
+              id: typeof item.id === 'string' && item.id.trim() ? item.id : `nqdc-${idx}-${Date.now()}`,
+              contribution: contrib,
+              contributionAge: contribAge,
+              vestingAge: vestAge,
+              distributionSchedule: isValidSchedule(item.distributionSchedule) ? item.distributionSchedule : '5_year',
+            };
+          });
+      }
+    } else if (urlParams.get('enableNqdc') === 'true') {
+      // Backwards-compatible migration for legacy single-NQDC URLs
+      const legacyContribution = parseFloat(urlParams.get('nqdcContribution') || '100000');
+      const legacyContribAge = parseFloat(urlParams.get('nqdcContributionAge') || String(initialParams.currentAge));
+      const legacyVestingAge = parseFloat(urlParams.get('nqdcVestingAge') || String(initialParams.currentAge + 5));
+      const legacySchedule = urlParams.get('nqdcDistributionSchedule');
+      const contribAge = Number.isFinite(legacyContribAge)
+        ? Math.max(initialParams.currentAge, Math.min(94, Math.round(legacyContribAge)))
+        : initialParams.currentAge;
+      const minVest = Math.max(initialParams.currentAge + 5, contribAge + 1);
+      const vestAge = Number.isFinite(legacyVestingAge)
+        ? Math.max(minVest, Math.min(100, Math.round(legacyVestingAge)))
+        : minVest;
+      initialParams.nqdcPlans = [
+        {
+          id: 'nqdc-legacy-1',
+          contribution: Number.isFinite(legacyContribution) ? Math.max(0, legacyContribution) : 100000,
+          contributionAge: contribAge,
+          vestingAge: vestAge,
+          distributionSchedule: isValidSchedule(legacySchedule) ? legacySchedule : '5_year',
+        },
+      ];
+    }
+
+    const eventsParam = urlParams.get('events');
+    if (eventsParam !== null) {
+      try {
+        const parsedEvents = JSON.parse(eventsParam);
+        if (Array.isArray(parsedEvents)) {
+          initialParams.events = parsedEvents;
+        }
+      } catch {
+        try {
+          const parsedEvents = JSON.parse(decodeURIComponent(eventsParam));
+          if (Array.isArray(parsedEvents)) {
+            initialParams.events = parsedEvents;
+          }
+        } catch {
+          initialParams.events = [];
+        }
+      }
+    }
     
-    return initialParams as SimulationParams;
+    return initialParams;
   });
 
   const [activeTab, setActiveTab] = useState<'dashboard' | 'inputs' | 'education' | 'methodology' | 'legacy'>(() => {
@@ -367,14 +531,32 @@ export default function App() {
     return 'dashboard';
   });
 
-  const [legacyAge, setLegacyAge] = useState<number>(100);
-  const [heirBaseIncome, setHeirBaseIncome] = useState<number>(100000);
+  const [legacyAge, setLegacyAge] = useState<number>(() => {
+    const urlParams = new URLSearchParams(window.location.search);
+    const val = urlParams.get('legacyAge');
+    if (val !== null) {
+      const parsed = parseInt(val, 10);
+      if (!isNaN(parsed)) return Math.min(100, Math.max(1, parsed));
+    }
+    return 100;
+  });
+
+  const [heirBaseIncome, setHeirBaseIncome] = useState<number>(() => {
+    const urlParams = new URLSearchParams(window.location.search);
+    const val = urlParams.get('heirBaseIncome');
+    if (val !== null) {
+      const parsed = parseInt(val, 10);
+      if (!isNaN(parsed)) return Math.min(500000, Math.max(0, parsed));
+    }
+    return 100000;
+  });
   const [carouselIndex, setCarouselIndex] = useState(0);
   const [hoveredData, setHoveredData] = useState<any>(null);
   const [lockedAge, setLockedAge] = useState<number | null>(null);
   const [editingEvent, setEditingEvent] = useState<{ age: number } | null>(null);
   const [windowWidth, setWindowWidth] = useState(typeof window !== 'undefined' ? window.innerWidth : 1200);
   const [mobileAgeLimit, setMobileAgeLimit] = useState<number>(85);
+  const [isChartsExpanded, setIsChartsExpanded] = useState<boolean>(false);
 
   useEffect(() => {
     const handleResize = () => setWindowWidth(window.innerWidth);
@@ -414,6 +596,51 @@ export default function App() {
   };
 
   const results = useMemo(() => runSimulation(params), [params]);
+
+  const chartMaxAge = isChartsExpanded ? 100 : Math.max(85, params.currentAge + 1);
+
+  const visibleYears = useMemo(() => {
+    return results.years.filter(y => y.age <= chartMaxAge);
+  }, [results.years, chartMaxAge]);
+
+  const toggleChartsExpanded = () => {
+    setIsChartsExpanded(prev => {
+      const next = !prev;
+      if (!next && lockedAge !== null && lockedAge > 85) {
+        setLockedAge(null);
+      }
+      return next;
+    });
+  };
+
+  const renderChartExpandButton = () => {
+    if (params.currentAge >= 85) return null;
+    const label = isChartsExpanded ? 'Collapse all charts to age 85' : 'Expand all charts to age 100';
+    return (
+      <AppTooltip content={label} className="flex items-stretch shrink-0">
+        <button
+          type="button"
+          onClick={toggleChartsExpanded}
+          aria-label={label}
+          className={cn(
+            "w-8 rounded-xl border transition-all flex flex-col items-center justify-center gap-1 cursor-pointer group",
+            isChartsExpanded
+              ? "bg-[#141414]/5 border-[#141414]/15 text-[#141414]/70 hover:bg-[#141414]/10 hover:text-[#141414]"
+              : "bg-[#F5F5F4]/80 border-[#141414]/10 text-[#141414]/45 hover:bg-[#141414]/8 hover:text-[#141414]"
+          )}
+        >
+          {isChartsExpanded ? (
+            <ChevronLeft className="w-4 h-4 transition-transform group-hover:-translate-x-0.5" />
+          ) : (
+            <ChevronRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+          )}
+          <span className="text-[9px] font-bold tabular-nums leading-none opacity-70 group-hover:opacity-100">
+            {isChartsExpanded ? '85' : '100'}
+          </span>
+        </button>
+      </AppTooltip>
+    );
+  };
 
   const mobileYears = useMemo(() => {
     return results.years.filter(y => y.age <= mobileAgeLimit);
@@ -481,16 +708,23 @@ export default function App() {
   useEffect(() => {
     const urlParams = new URLSearchParams();
     Object.entries(params).forEach(([key, value]) => {
-      if (key === 'events') {
-        urlParams.set(key, encodeURIComponent(JSON.stringify(value)));
+      if (key === 'events' || key === 'nqdcPlans') {
+        urlParams.set(key, JSON.stringify(value));
+      } else if (typeof value === 'number') {
+        const safeNum = Number.isFinite(value)
+          ? value
+          : (DEFAULT_PARAMS[key as keyof typeof DEFAULT_PARAMS] as number ?? 0);
+        urlParams.set(key, String(safeNum));
       } else {
         urlParams.set(key, String(value));
       }
     });
+    urlParams.set('legacyAge', String(legacyAge));
+    urlParams.set('heirBaseIncome', String(heirBaseIncome));
     urlParams.set('tab', activeTab);
     const newUrl = `${window.location.pathname}?${urlParams.toString()}`;
     window.history.replaceState(null, '', newUrl);
-  }, [params, activeTab]);
+  }, [params, activeTab, legacyAge, heirBaseIncome]);
 
   const EventModal = () => {
     if (!editingEvent) return null;
@@ -680,10 +914,146 @@ export default function App() {
           newParams.inflationRate = Math.round(propInflation * 1000) / 1000;
         }
       }
+
+      // Adjust 401(k) and Mega Backdoor defaults/caps when Filing Status switches between MFJ and Single
+      if (key === 'filingStatus' && (value === 'MFJ' || value === 'Single') && value !== prev.filingStatus) {
+        const prevLimits = getIrs401kLimits(prev.currentAge, 1, prev.filingStatus);
+        const nextLimits = getIrs401kLimits(prev.currentAge, 1, value);
+
+        if (!prev.maxOutTraditional401k) {
+          if (
+            prev.traditional401kContribution === prevLimits.maxElectiveDeferral ||
+            prev.traditional401kContribution > nextLimits.maxElectiveDeferral
+          ) {
+            newParams.traditional401kContribution = nextLimits.maxElectiveDeferral;
+          }
+        }
+
+        const prevBase401k = prev.maxOutTraditional401k
+          ? prevLimits.base402g
+          : Math.min(Math.max(0, prev.traditional401kContribution || 0), prevLimits.base402g);
+        const prevMaxMega = Math.max(0, prevLimits.total415c - prevBase401k);
+
+        const nextBase401k = newParams.maxOutTraditional401k
+          ? nextLimits.base402g
+          : Math.min(Math.max(0, newParams.traditional401kContribution || 0), nextLimits.base402g);
+        const nextMaxMega = Math.max(0, nextLimits.total415c - nextBase401k);
+
+        if (!prev.maxOutMegaBackdoorRoth) {
+          if (
+            prev.megaBackdoorRothAmount === prevMaxMega ||
+            prev.megaBackdoorRothAmount > nextMaxMega
+          ) {
+            newParams.megaBackdoorRothAmount = nextMaxMega;
+          }
+        }
+      }
+
+      // Enforce NQDC timing invariants across all elections when currentAge changes
+      if (key === 'currentAge' && typeof value === 'number' && !isNaN(value)) {
+        newParams.nqdcPlans = prev.nqdcPlans.map((plan) => {
+          const contribAge = isNaN(plan.contributionAge) || plan.contributionAge < value ? value : plan.contributionAge;
+          const minVesting = Math.max(value + 5, contribAge + 1);
+          const vestAge = isNaN(plan.vestingAge) || plan.vestingAge < minVesting ? minVesting : plan.vestingAge;
+          return { ...plan, contributionAge: contribAge, vestingAge: vestAge };
+        });
+      }
       
       return newParams;
     });
   };
+
+  const handleAddNqdcPlan = () => {
+    setParams(prev => {
+      const last = prev.nqdcPlans[prev.nqdcPlans.length - 1];
+      const nextContribAge = last
+        ? Math.min(94, Math.max(prev.currentAge, (isNaN(last.contributionAge) ? prev.currentAge : last.contributionAge) + 1))
+        : prev.currentAge;
+      const minVest = Math.max(prev.currentAge + 5, nextContribAge + 1);
+      const nextVestAge = last
+        ? Math.min(100, Math.max(minVest, isNaN(last.vestingAge) ? minVest : last.vestingAge))
+        : Math.min(100, Math.max(minVest, prev.retirementAge));
+      const newPlan: NqdcElection = {
+        id: `nqdc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        contribution: last ? last.contribution : 100000,
+        contributionAge: nextContribAge,
+        vestingAge: nextVestAge,
+        distributionSchedule: last ? last.distributionSchedule : '5_year',
+      };
+      return { ...prev, nqdcPlans: [...prev.nqdcPlans, newPlan] };
+    });
+  };
+
+  const handleUpdateNqdcPlan = (id: string, updates: Partial<NqdcElection>) => {
+    setParams(prev => ({
+      ...prev,
+      nqdcPlans: prev.nqdcPlans.map(plan => {
+        if (plan.id !== id) return plan;
+        const next = { ...plan, ...updates };
+        if (updates.contributionAge !== undefined && !isNaN(updates.contributionAge)) {
+          const minVest = Math.max(prev.currentAge + 5, updates.contributionAge + 1);
+          if (isNaN(next.vestingAge) || next.vestingAge < minVest) {
+            next.vestingAge = minVest;
+          }
+        }
+        return next;
+      }),
+    }));
+  };
+
+  const handleRemoveNqdcPlan = (id: string) => {
+    setParams(prev => ({
+      ...prev,
+      nqdcPlans: prev.nqdcPlans.filter(plan => plan.id !== id),
+    }));
+  };
+
+  const currentCalendarYear = new Date().getFullYear();
+  const hasNqdc = params.nqdcPlans.length > 0;
+
+  // Merge overlapping or adjacent NQDC payout windows across all elections for clean chart shading
+  const nqdcPayoutRanges = useMemo(() => {
+    const raw = params.nqdcPlans
+      .filter(plan => (plan.contribution || 0) > 0)
+      .map(plan => {
+        const effContrib = Math.max(params.currentAge, isNaN(plan.contributionAge) ? params.currentAge : plan.contributionAge);
+        const minVest = Math.max(params.currentAge + 5, effContrib + 1);
+        const effVest = Math.max(minVest, isNaN(plan.vestingAge) ? minVest : plan.vestingAge);
+        const years = plan.distributionSchedule === 'lump_sum' ? 1 : plan.distributionSchedule === '10_year' ? 10 : 5;
+        return { start: effVest, end: effVest + years - 1 };
+      })
+      .sort((a, b) => a.start - b.start);
+
+    const merged: Array<{ start: number; end: number }> = [];
+    for (const r of raw) {
+      const last = merged[merged.length - 1];
+      if (last && r.start <= last.end + 1) {
+        last.end = Math.max(last.end, r.end);
+      } else {
+        merged.push({ ...r });
+      }
+    }
+    return merged;
+  }, [params.nqdcPlans, params.currentAge]);
+
+  const nqdcRequestedByAge = useMemo(() => {
+    const totals = new Map<number, number>();
+    for (const plan of params.nqdcPlans) {
+      const effContrib = Math.max(params.currentAge, isNaN(plan.contributionAge) ? params.currentAge : plan.contributionAge);
+      const amt = Math.max(0, plan.contribution || 0);
+      totals.set(effContrib, (totals.get(effContrib) || 0) + amt);
+    }
+    return totals;
+  }, [params.nqdcPlans, params.currentAge]);
+
+  const currentYearIrsLimits = useMemo(
+    () => getIrs401kLimits(params.currentAge, 1, params.filingStatus),
+    [params.currentAge, params.filingStatus]
+  );
+  const currentYearBase401kUsed = params.maxOutTraditional401k
+    ? currentYearIrsLimits.base402g
+    : Math.min(Math.max(0, params.traditional401kContribution || 0), currentYearIrsLimits.base402g);
+  const currentYearMaxMegaBackdoor = Math.max(0, currentYearIrsLimits.total415c - currentYearBase401kUsed);
 
   const getInputValue = (val: number) => (isNaN(val) ? '' : val);
 
@@ -760,15 +1130,30 @@ export default function App() {
                             } as any)}
                           />
                         )}
+                        {nqdcPayoutRanges.filter(r => r.start <= mobileAgeLimit).map((range) => (
+                          <ReferenceArea
+                            key={`mobile-bal-nqdc-${range.start}-${range.end}`}
+                            {...({
+                              x1: range.start - 0.5,
+                              x2: Math.min(mobileAgeLimit, range.end + 0.5),
+                              stroke: "none",
+                              fill: "#0D9488",
+                              fillOpacity: 0.08
+                            } as any)}
+                          />
+                        ))}
                         <ReferenceLine x={73} stroke="#141414" strokeDasharray="3 3" opacity={0.3} label={{ value: 'RMD', position: 'insideTopLeft', fontSize: 8, fill: '#141414' }} />
                         <Line type="monotone" dataKey="traditionalBalance" stroke="#141414" strokeWidth={2} dot={false} />
                         <Line type="monotone" dataKey="rothBalance" stroke="#F27D26" strokeWidth={2} dot={false} />
                         <Line type="monotone" dataKey="brokerageBalance" stroke="#6366F1" strokeWidth={2} dot={false} />
+                        {hasNqdc && (
+                          <Line type="monotone" dataKey="nqdcBalance" stroke="#0D9488" strokeWidth={2} dot={false} />
+                        )}
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
                   
-                  {<MobileDetailSection data={hoveredData} />}
+                  {<MobileDetailSection data={hoveredData} enableNqdc={hasNqdc} avoidEarlyPenalty={params.avoidEarlyPenalty} />}
                 </div>
               )}
               {carouselIndex === 1 && (
@@ -866,12 +1251,24 @@ export default function App() {
                             } as any)}
                           />
                         )}
+                        {nqdcPayoutRanges.filter(r => r.start <= mobileAgeLimit).map((range) => (
+                          <ReferenceArea
+                            key={`mobile-tax-nqdc-${range.start}-${range.end}`}
+                            {...({
+                              x1: range.start - 0.5,
+                              x2: Math.min(mobileAgeLimit, range.end + 0.5),
+                              stroke: "none",
+                              fill: "#0D9488",
+                              fillOpacity: 0.08
+                            } as any)}
+                          />
+                        ))}
                         <ReferenceLine x={73} stroke="#141414" strokeDasharray="3 3" opacity={0.3} label={{ value: 'RMD', position: 'insideTopLeft', fontSize: 8, fill: '#141414' }} />
                         <Bar dataKey="taxPaid" fill="#141414" radius={[2, 2, 0, 0]} />
                       </BarChart>
                     </ResponsiveContainer>
                   </div>
-                  {<MobileDetailSection data={hoveredData} />}
+                  {<MobileDetailSection data={hoveredData} enableNqdc={hasNqdc} avoidEarlyPenalty={params.avoidEarlyPenalty} />}
                 </div>
               )}
               {carouselIndex === 3 && (
@@ -925,7 +1322,7 @@ export default function App() {
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
-                  {<MobileDetailSection data={hoveredData} />}
+                  {<MobileDetailSection data={hoveredData} enableNqdc={hasNqdc} avoidEarlyPenalty={params.avoidEarlyPenalty} />}
                 </div>
               )}
             </motion.div>
@@ -966,9 +1363,12 @@ export default function App() {
         "w-full md:w-80 md:h-full md:overflow-y-auto bg-white border-r border-[#141414]/10 p-6 pb-24 md:pb-6",
         activeTab === 'inputs' ? "block" : "hidden md:block"
       )}>
-        <div className="hidden md:flex items-center gap-2 mb-8">
-          <Calculator className="w-6 h-6 text-[#141414]" />
-          <h1 className="text-xl font-bold tracking-tight">Decumulate</h1>
+        <div className="hidden md:flex items-center gap-2.5 mb-8">
+          <Calculator className="w-6 h-6 text-[#141414] shrink-0" />
+          <div>
+            <h1 className="text-xl font-bold tracking-tight leading-none">Decumulate</h1>
+            <p className="text-[10px] font-medium text-[#141414]/45 mt-0.5">Financial Planning &amp; Forecasting</p>
+          </div>
         </div>
 
         <div className="space-y-6">
@@ -1039,7 +1439,7 @@ export default function App() {
                 value={params.currentIncome}
                 onChange={(val) => handleParamChange('currentIncome', val)}
                 label="Current Annual Income"
-                tooltip="Your gross annual W-2 wages. This grows by the 'Income Increase %' until retirement or gap years."
+                tooltip="Your gross annual W-2 wages, growing by the 'Annual Income Increase %' each working year until retirement (or adjusted during an optional gap-year window)."
               />
               <div>
                 <label className="block text-xs font-medium mb-1">Annual Income Increase (%)</label>
@@ -1061,7 +1461,9 @@ export default function App() {
 
           <section>
             <div className="flex items-center justify-between mb-4">
-              <h2 className="text-xs font-bold uppercase tracking-widest text-[#141414]/50">Gap Year and Roth Strategy</h2>
+              <AppTooltip content="Optional strategy module: model a temporary lower-income window and/or multi-year Traditional-to-Roth conversions to optimize lifetime tax brackets.">
+                <h2 className="text-xs font-bold uppercase tracking-widest text-[#141414]/50 cursor-help border-b border-dotted border-[#141414]/15">Gap Year &amp; Roth Strategy</h2>
+              </AppTooltip>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input 
                   type="checkbox" 
@@ -1223,19 +1625,250 @@ export default function App() {
               />
 
               <div className="pt-2 border-t border-[#141414]/5 space-y-4">
-                <NumericInput 
-                  value={params.traditional401kContribution}
-                  onChange={(val) => handleParamChange('traditional401kContribution', val)}
-                  label="Annual Trad. 401k Contribution"
-                  tooltip="The amount you contribute to your Traditional 401k each working year. This reduces your taxable income today. Default is the 2024 IRS limit."
-                />
+                <div>
+                  <NumericInput 
+                    value={params.maxOutTraditional401k ? currentYearIrsLimits.maxElectiveDeferral : params.traditional401kContribution}
+                    onChange={(val) => handleParamChange('traditional401kContribution', val)}
+                    disabled={params.maxOutTraditional401k}
+                    label="Annual Trad. 401k Contribution"
+                    headerAction={
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={params.maxOutTraditional401k}
+                          onChange={(e) => handleParamChange('maxOutTraditional401k', e.target.checked)}
+                          className="w-3.5 h-3.5 rounded border-[#141414]/25 text-[#141414] focus:ring-[#141414]"
+                        />
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-[#141414]/70 hover:text-[#141414] transition-colors">
+                          Max IRS
+                        </span>
+                      </label>
+                    }
+                    tooltip="Annual pre-tax Traditional 401(k) deferral during working years. Both your contribution and the IRS 402(g) limit adjust annually by your inflation rate (IRS $500 COLA steps) and scale by filing status (Single: $24,500 in 2026, +$8,000 catch-up at 50+, +$11,250 at 60–63; MFJ: 2× household limit for two spouses — $49,000, +$16,000 at 50+, +$22,500 at 60–63; SECURE 2.0 requires Roth catch-ups for earners $150k+). Check 'Max IRS' to auto-track the full limit every year."
+                  />
+                  <p className="text-[10px] text-[#141414]/45 mt-1 leading-snug tabular-nums">
+                    {params.maxOutTraditional401k
+                      ? `Auto-maxed to ${formatCurrency(currentYearIrsLimits.maxElectiveDeferral)} (2026 ${params.filingStatus} limit${params.filingStatus === 'MFJ' ? ' · 2 spouses' : ''}${currentYearIrsLimits.catchUp > 0 ? ' incl. catch-up' : ''}) · grows with inflation & catch-ups`
+                      : `Adjusted annually for inflation · 2026 ${params.filingStatus} cap: ${formatCurrency(currentYearIrsLimits.maxElectiveDeferral)}${params.filingStatus === 'MFJ' ? ` (2× ${formatCurrency(currentYearIrsLimits.perPersonMaxElectiveDeferral)})` : ''}${params.traditional401kContribution > currentYearIrsLimits.maxElectiveDeferral ? ' (capped at limit)' : ''}`}
+                  </p>
+                </div>
 
-                <NumericInput 
-                  value={params.megaBackdoorRothAmount}
-                  onChange={(val) => handleParamChange('megaBackdoorRothAmount', val)}
-                  label="Mega Backdoor Roth Amount"
-                  tooltip="The additional amount you save to a Roth account via the Mega Backdoor strategy after reaching your 401k limit. Default is approximate remaining IRS total contribution space."
-                />
+                <div>
+                  <NumericInput 
+                    value={params.maxOutMegaBackdoorRoth ? currentYearMaxMegaBackdoor : params.megaBackdoorRothAmount}
+                    onChange={(val) => handleParamChange('megaBackdoorRothAmount', val)}
+                    disabled={params.maxOutMegaBackdoorRoth}
+                    label="Mega Backdoor Roth Amount"
+                    headerAction={
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={params.maxOutMegaBackdoorRoth}
+                          onChange={(e) => handleParamChange('maxOutMegaBackdoorRoth', e.target.checked)}
+                          className="w-3.5 h-3.5 rounded border-[#141414]/25 text-[#141414] focus:ring-[#141414]"
+                        />
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-[#141414]/70 hover:text-[#141414] transition-colors">
+                          Max IRS
+                        </span>
+                      </label>
+                    }
+                    tooltip="After-tax Mega Backdoor Roth contribution funded from cash surplus during working years. Both your contribution and the IRS 415(c) total plan limit adjust annually by your inflation rate ($1,000 COLA steps) and scale by filing status (Single: $72,000 in 2026; MFJ: $144,000 for two spouses). Remaining room equals the 415(c) cap minus your base 402(g) deferral (age 50+/60–63 catch-ups sit above 415(c); assumes $0 employer match). Check 'Max IRS' to auto-fill all available 415(c) room each year."
+                  />
+                  <p className="text-[10px] text-[#141414]/45 mt-1 leading-snug tabular-nums">
+                    {params.maxOutMegaBackdoorRoth
+                      ? `Auto-maxed to ${formatCurrency(currentYearMaxMegaBackdoor)} (2026 ${params.filingStatus} 415(c) room${params.filingStatus === 'MFJ' ? ' · 2 spouses' : ''}) · grows with inflation`
+                      : `Adjusted annually for inflation · 2026 ${params.filingStatus} 415(c) room: ${formatCurrency(currentYearMaxMegaBackdoor)}${params.filingStatus === 'MFJ' ? ` (2× ${formatCurrency(currentYearIrsLimits.perPersonTotal415c)} cap)` : ''}${params.megaBackdoorRothAmount > currentYearMaxMegaBackdoor ? ' (capped at limit)' : ''}`}
+                  </p>
+                </div>
+              </div>
+
+              {/* Nonqualified Deferred Compensation (NQDC) Plans */}
+              <div className="pt-4 border-t border-[#141414]/10 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <AppTooltip content="Nonqualified Deferred Compensation (IRC Section 409A). Add one or more annual pre-tax W-2 deferral elections. Each election is tracked independently, compounds at market return, and is taxed 100% as ordinary income upon distribution (never capital gains), with no 10% early withdrawal penalty before age 59.5.">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#141414]/70 cursor-help border-b border-dotted border-[#141414]/20">
+                        NQDC Plans (409A)
+                      </span>
+                    </AppTooltip>
+                    {params.nqdcPlans.length > 0 && (
+                      <span className="text-[10px] font-bold text-[#0D9488] tabular-nums">
+                        ({params.nqdcPlans.length})
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAddNqdcPlan}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0D9488]/10 text-[#0D9488] hover:bg-[#0D9488] hover:text-white text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    Add Election
+                  </button>
+                </div>
+
+                {params.nqdcPlans.length === 0 ? (
+                  <p className="text-[11px] text-[#141414]/45 leading-relaxed bg-[#F5F5F4]/70 border border-dashed border-[#141414]/15 rounded-xl px-3 py-2.5">
+                    No NQDC elections configured. Click <span className="font-semibold text-[#0D9488]">Add Election</span> to model one or more annual IRC 409A pre-tax deferrals across working years.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {params.nqdcPlans.map((plan, index) => {
+                      const effContribAge = Math.max(
+                        params.currentAge,
+                        isNaN(plan.contributionAge) ? params.currentAge : plan.contributionAge
+                      );
+                      const minVestAge = Math.max(params.currentAge + 5, effContribAge + 1);
+                      const effVestAge = Math.max(
+                        minVestAge,
+                        isNaN(plan.vestingAge) ? minVestAge : plan.vestingAge
+                      );
+                      const contribYearData = results.years.find(y => y.age === effContribAge);
+                      const totalRequestedThisAge = nqdcRequestedByAge.get(effContribAge) || 0;
+                      const isZeroW2 = (plan.contribution || 0) > 0 && contribYearData && contribYearData.nqdcContribution === 0;
+                      const isCappedW2 =
+                        (plan.contribution || 0) > 0 &&
+                        contribYearData &&
+                        contribYearData.nqdcContribution > 0 &&
+                        contribYearData.nqdcContribution + 0.5 < totalRequestedThisAge;
+
+                      return (
+                        <div
+                          key={plan.id}
+                          className="p-3 bg-white border border-[#141414]/10 rounded-xl space-y-3"
+                        >
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-1.5">
+                              <span className="w-2 h-2 rounded-full bg-[#0D9488]" />
+                              <span className="text-[11px] font-bold text-[#141414]">
+                                Election #{index + 1}
+                              </span>
+                              <span className="text-[10px] text-[#141414]/40 tabular-nums">
+                                · Age {effContribAge} → {effVestAge}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveNqdcPlan(plan.id)}
+                              aria-label={`Remove NQDC Election ${index + 1}`}
+                              className="p-1 rounded-md text-[#141414]/35 hover:text-red-500 hover:bg-red-50 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <NumericInput
+                            value={plan.contribution}
+                            onChange={(val) => handleUpdateNqdcPlan(plan.id, { contribution: val })}
+                            label="Pre-Tax Deferral"
+                            indicatorColor="#0D9488"
+                            tooltip="Pre-tax deferral deducted from your W-2 salary in this election's contribution year (total deferrals in the same year are capped at W-2 income remaining after your Traditional 401k contribution)."
+                          />
+
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="block text-xs font-medium">Contrib. Age</label>
+                                <span className="text-[10px] text-[#141414]/40 tabular-nums">
+                                  {currentCalendarYear + (effContribAge - params.currentAge)}
+                                </span>
+                              </div>
+                              <input
+                                type="number"
+                                min={params.currentAge}
+                                max={94}
+                                value={getInputValue(plan.contributionAge)}
+                                onChange={(e) => handleUpdateNqdcPlan(plan.id, { contributionAge: parseInt(e.target.value) })}
+                                onBlur={() => {
+                                  if (isNaN(plan.contributionAge) || plan.contributionAge < params.currentAge) {
+                                    handleUpdateNqdcPlan(plan.id, { contributionAge: params.currentAge });
+                                  } else if (plan.contributionAge > 94) {
+                                    handleUpdateNqdcPlan(plan.id, { contributionAge: 94 });
+                                  }
+                                }}
+                                className="w-full bg-[#F5F5F4] border-none rounded-lg px-2.5 py-1.5 text-sm tabular-nums focus:ring-2 focus:ring-[#0D9488]"
+                              />
+                            </div>
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <AppTooltip content="Must be at least 5 years from your current age and after this election's contribution age.">
+                                  <label className="block text-xs font-medium cursor-help border-b border-dotted border-[#141414]/15">Vesting Age</label>
+                                </AppTooltip>
+                                <span className="text-[10px] text-[#141414]/40 tabular-nums">
+                                  {currentCalendarYear + (effVestAge - params.currentAge)}
+                                </span>
+                              </div>
+                              <input
+                                type="number"
+                                min={minVestAge}
+                                max={100}
+                                value={getInputValue(plan.vestingAge)}
+                                onChange={(e) => handleUpdateNqdcPlan(plan.id, { vestingAge: parseInt(e.target.value) })}
+                                onBlur={() => {
+                                  if (isNaN(plan.vestingAge) || plan.vestingAge < minVestAge) {
+                                    handleUpdateNqdcPlan(plan.id, { vestingAge: minVestAge });
+                                  } else if (plan.vestingAge > 100) {
+                                    handleUpdateNqdcPlan(plan.id, { vestingAge: 100 });
+                                  }
+                                }}
+                                className={cn(
+                                  "w-full bg-[#F5F5F4] border-none rounded-lg px-2.5 py-1.5 text-sm tabular-nums focus:ring-2 focus:ring-[#0D9488]",
+                                  !isNaN(plan.vestingAge) && plan.vestingAge < minVestAge && "ring-2 ring-amber-500"
+                                )}
+                              />
+                            </div>
+                          </div>
+
+                          {!isNaN(plan.vestingAge) && plan.vestingAge < minVestAge && (
+                            <p className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug">
+                              Vesting must be at least age {minVestAge} (5+ yrs out &amp; after contrib. age). Using age {minVestAge}.
+                            </p>
+                          )}
+
+                          {isZeroW2 && (
+                            <p className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug">
+                              No W-2 income available at age {effContribAge} (retired or $0 gap year), so deferral is $0.
+                            </p>
+                          )}
+
+                          {isCappedW2 && contribYearData && (
+                            <p className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug tabular-nums">
+                              Age {effContribAge} deferrals capped at available W-2 income after 401(k): {formatCurrency(contribYearData.nqdcContribution)}.
+                            </p>
+                          )}
+
+                          <div>
+                            <label className="block text-[11px] font-medium text-[#141414]/70 mb-1">Distribution Schedule</label>
+                            <div className="grid grid-cols-3 gap-1 p-1 bg-[#F5F5F4] rounded-lg">
+                              {([
+                                { id: 'lump_sum', label: 'Lump Sum' },
+                                { id: '5_year', label: '5 Years' },
+                                { id: '10_year', label: '10 Years' },
+                              ] as const).map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => handleUpdateNqdcPlan(plan.id, { distributionSchedule: opt.id })}
+                                  className={cn(
+                                    "py-1.5 px-1.5 rounded-md text-[11px] font-semibold transition-all whitespace-nowrap cursor-pointer",
+                                    plan.distributionSchedule === opt.id
+                                      ? "bg-[#0D9488] text-white shadow-xs"
+                                      : "text-[#141414]/60 hover:text-[#141414]"
+                                  )}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <p className="text-[9px] text-[#141414]/45 leading-relaxed">
+                      Each election compounds independently at market return before &amp; during payout. Principal + growth taxed 100% as ordinary income (not LTCG); no 10% early penalty.
+                    </p>
+                  </div>
+                )}
               </div>
             </div>
           </section>
@@ -1344,9 +1977,13 @@ export default function App() {
                 <div className="flex items-center justify-between mb-8">
                   <div>
                     <h3 className="text-lg font-bold tracking-tight">Projected Asset Balances</h3>
-                    <p className="text-sm text-[#141414]/50">Growth of Brokerage, Traditional, and Roth accounts over time.</p>
+                    <p className="text-sm text-[#141414]/50">
+                      {hasNqdc
+                        ? "Growth of Brokerage, Traditional, Roth, and NQDC accounts over time."
+                        : "Growth of Brokerage, Traditional, and Roth accounts over time."}
+                    </p>
                   </div>
-                  <div className="flex gap-4">
+                  <div className="flex flex-wrap gap-4">
                     <div className="flex items-center gap-2">
                       <div className="w-3 h-3 rounded-full bg-[#141414]" />
                       <span className="text-xs font-medium">Traditional</span>
@@ -1359,150 +1996,23 @@ export default function App() {
                       <div className="w-3 h-3 rounded-full bg-[#6366F1]" />
                       <span className="text-xs font-medium">Brokerage</span>
                     </div>
+                    {hasNqdc && (
+                      <div className="flex items-center gap-2">
+                        <div className="w-3 h-3 rounded-full bg-[#0D9488]" />
+                        <span className="text-xs font-medium">NQDC</span>
+                      </div>
+                    )}
                   </div>
                 </div>
-                <div className="h-[400px]">
-                  <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={0}>
-                    <LineChart 
-                      data={results.years}
-                      onMouseMove={(e: any) => {
-                        if (lockedAge === null && e && e.activeLabel) {
-                          const dataPoint = results.years.find(y => y.age === e.activeLabel);
-                          if (dataPoint) setHoveredData(dataPoint);
-                        }
-                      }}
-                      onClick={(e: any) => {
-                        if (e && e.activeLabel) {
-                          setLockedAge(prev => prev === e.activeLabel ? null : e.activeLabel);
-                        }
-                      }}
-                      onMouseLeave={() => {
-                        if (lockedAge === null) setHoveredData(defaultYearData);
-                      }}
-                      onTouchMove={(e: any) => {
-                        if (lockedAge === null && e && e.activeLabel) {
-                          const dataPoint = results.years.find(y => y.age === e.activeLabel);
-                          if (dataPoint) setHoveredData(dataPoint);
-                        }
-                      }}
-                      onTouchEnd={() => {
-                        if (lockedAge === null) setHoveredData(defaultYearData);
-                      }}
-                    >
-                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#14141410" />
-                      <XAxis 
-                        dataKey="age" 
-                        type="number" 
-                        domain={['dataMin', 'dataMax']} 
-                        ticks={getXAxisTicks(results.years, false)}
-                        axisLine={false} 
-                        tickLine={false} 
-                        tick={{fontSize: 12}} 
-                      />
-                      <YAxis axisLine={false} tickLine={false} tick={{fontSize: 12}} tickFormatter={(v) => `$${v/1000000}M`} />
-                      {params.enableGapYear && (
-                        <ReferenceArea 
-                          {...({
-                            x1: params.gapYearStartAge - 0.5,
-                            x2: params.gapYearStartAge + params.gapYearDuration - 0.5,
-                            stroke: "none",
-                            fill: "#F27D26",
-                            fillOpacity: 0.05,
-                            label: { value: 'Roth Years', position: 'top', fontSize: 10, fill: '#F27D26', fontWeight: 'bold' }
-                          } as any)}
-                        />
-                      )}
-                      <ReferenceLine 
-                        x={params.ssStartAge} 
-                        stroke="#059669" 
-                        strokeDasharray="3 3" 
-                        label={{ value: 'SS Start', position: 'insideTopLeft', fontSize: 10, fill: '#059669', fontWeight: 'bold' }} 
-                      />
-                      <ReferenceLine 
-                        x={73} 
-                        stroke="#141414" 
-                        strokeDasharray="3 3" 
-                        label={{ value: 'RMD Start', position: 'insideTopLeft', fontSize: 10, fill: '#141414', fontWeight: 'bold' }} 
-                      />
-                      <Line type="monotone" dataKey="traditionalBalance" stroke="#141414" strokeWidth={3} dot={false} />
-                      <Line type="monotone" dataKey="rothBalance" stroke="#F27D26" strokeWidth={3} dot={false} />
-                      <Line type="monotone" dataKey="brokerageBalance" stroke="#6366F1" strokeWidth={3} dot={false} />
-                      <Line type="monotone" dataKey="inflationRef" stroke="#141414" strokeWidth={2} strokeDasharray="5 5" dot={false} />
-                      {lockedAge !== null && (
-                        <ReferenceLine 
-                          x={lockedAge} 
-                          stroke="#141414" 
-                          strokeWidth={2} 
-                          strokeOpacity={0.8}
-                        />
-                      )}
-                      {params.events.map(event => (
-                        <ReferenceLine
-                          key={event.id}
-                          x={event.age}
-                          stroke={event.type === 'expense' ? '#EF4444' : '#059669'}
-                          strokeOpacity={hoveredData?.age === event.age ? 0.8 : 0.4}
-                          strokeWidth={hoveredData?.age === event.age ? 3 : 2}
-                        />
-                      ))}
-                      {params.events.map(event => {
-                        const dataPoint = results.years.find(y => y.age === event.age);
-                        if (!dataPoint) return null;
-                        const isHovered = hoveredData?.age === event.age;
-                        return (
-                          <ReferenceDot
-                            key={event.id}
-                            x={event.age}
-                            y={dataPoint.totalBalance}
-                            r={isHovered ? 8 : 6}
-                            fill={event.type === 'expense' ? '#EF4444' : '#059669'}
-                            stroke="white"
-                            strokeWidth={2}
-                            label={isHovered ? {
-                              value: `${event.name}: ${formatCurrency(Math.abs(event.amount))}`,
-                              position: 'top',
-                              fill: event.type === 'expense' ? '#EF4444' : '#059669',
-                              fontSize: 12,
-                              fontWeight: 'bold',
-                              offset: 15
-                            } : undefined}
-                          />
-                        );
-                      })}
-                      {firstPenaltyAge && (
-                        <ReferenceLine 
-                          x={firstPenaltyAge} 
-                          stroke="#EF4444" 
-                          strokeDasharray="3 3"
-                          label={(props: any) => {
-                            const { viewBox } = props;
-                            return (
-                              <g className="cursor-help" title="Early Withdrawal Penalty Detected: A 10% federal penalty is applied to Traditional withdrawals before age 59.5.">
-                                <circle cx={viewBox.x} cy={viewBox.y + viewBox.height - 15} r="10" fill="#EF4444" />
-                                <text x={viewBox.x} y={viewBox.y + viewBox.height - 10} textAnchor="middle" fill="white" fontSize="14" fontWeight="bold">!</text>
-                              </g>
-                            );
-                          }}
-                        />
-                      )}
-                    </LineChart>
-                  </ResponsiveContainer>
-                </div>
-
-                <div className="mt-8 pt-8 border-t border-[#141414]/5">
-                  <div className="flex items-center justify-between mb-4">
-                    <div>
-                      <h4 className="text-sm font-bold tracking-tight">Annual Tax Obligation</h4>
-                      <p className="text-[10px] text-[#141414]/40 font-bold uppercase tracking-widest">Federal tax breakdown by age</p>
-                    </div>
-                  </div>
-                  <div className="h-[200px]">
+                <div className="flex items-stretch gap-2 h-[400px]">
+                  <div className="flex-1 min-w-0 h-full">
                     <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={0}>
-                      <BarChart 
-                        data={results.years}
+                      <LineChart 
+                        data={visibleYears}
+                        margin={{ top: 10, right: 8, left: 0, bottom: 0 }}
                         onMouseMove={(e: any) => {
                           if (lockedAge === null && e && e.activeLabel) {
-                            const dataPoint = results.years.find(y => y.age === e.activeLabel);
+                            const dataPoint = visibleYears.find(y => y.age === e.activeLabel);
                             if (dataPoint) setHoveredData(dataPoint);
                           }
                         }}
@@ -1516,7 +2026,7 @@ export default function App() {
                         }}
                         onTouchMove={(e: any) => {
                           if (lockedAge === null && e && e.activeLabel) {
-                            const dataPoint = results.years.find(y => y.age === e.activeLabel);
+                            const dataPoint = visibleYears.find(y => y.age === e.activeLabel);
                             if (dataPoint) setHoveredData(dataPoint);
                           }
                         }}
@@ -1525,33 +2035,21 @@ export default function App() {
                         }}
                       >
                         <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#14141410" />
-                        <Tooltip 
-                          cursor={{ fill: '#141414', fillOpacity: 0.04 }}
-                          content={() => null}
-                        />
                         <XAxis 
                           dataKey="age" 
                           type="number" 
                           domain={['dataMin', 'dataMax']} 
-                          ticks={getXAxisTicks(results.years, false)}
+                          ticks={getXAxisTicks(visibleYears, false)}
                           axisLine={false} 
                           tickLine={false} 
-                          tick={{fontSize: 10}} 
+                          tick={{fontSize: 12}} 
                         />
-                        <YAxis axisLine={false} tickLine={false} tick={{fontSize: 10}} tickFormatter={(v) => `$${v/1000}k`} />
-                        {lockedAge !== null && (
-                          <ReferenceLine 
-                            x={lockedAge} 
-                            stroke="#141414" 
-                            strokeWidth={2} 
-                            strokeOpacity={0.8}
-                          />
-                        )}
-                        {params.enableGapYear && (
+                        <YAxis width={58} axisLine={false} tickLine={false} tick={{fontSize: 12}} tickFormatter={formatAxisCurrency} />
+                        {params.enableGapYear && params.gapYearStartAge <= chartMaxAge && (
                           <ReferenceArea 
                             {...({
                               x1: params.gapYearStartAge - 0.5,
-                              x2: params.gapYearStartAge + params.gapYearDuration - 0.5,
+                              x2: Math.min(chartMaxAge, params.gapYearStartAge + params.gapYearDuration - 0.5),
                               stroke: "none",
                               fill: "#F27D26",
                               fillOpacity: 0.05,
@@ -1559,10 +2057,105 @@ export default function App() {
                             } as any)}
                           />
                         )}
-                        <Bar dataKey="taxPaid" fill="#141414" radius={[2, 2, 0, 0]} name="Tax Paid" />
-                      </BarChart>
+                        {nqdcPayoutRanges.filter(r => r.start <= chartMaxAge).map((range, idx) => (
+                          <ReferenceArea
+                            key={`desktop-bal-nqdc-${range.start}-${range.end}`}
+                            {...({
+                              x1: range.start - 0.5,
+                              x2: Math.min(chartMaxAge, range.end + 0.5),
+                              stroke: "none",
+                              fill: "#0D9488",
+                              fillOpacity: 0.08,
+                              label: idx === 0
+                                ? { value: 'NQDC Payout', position: 'insideTopRight', fontSize: 10, fill: '#0D9488', fontWeight: 'bold' }
+                                : undefined
+                            } as any)}
+                          />
+                        ))}
+                        {params.ssStartAge <= chartMaxAge && (
+                          <ReferenceLine 
+                            x={params.ssStartAge} 
+                            stroke="#059669" 
+                            strokeDasharray="3 3" 
+                            label={{ value: 'SS Start', position: 'insideTopLeft', fontSize: 10, fill: '#059669', fontWeight: 'bold' }} 
+                          />
+                        )}
+                        {73 <= chartMaxAge && (
+                          <ReferenceLine 
+                            x={73} 
+                            stroke="#141414" 
+                            strokeDasharray="3 3" 
+                            label={{ value: 'RMD Start', position: 'insideTopLeft', fontSize: 10, fill: '#141414', fontWeight: 'bold' }} 
+                          />
+                        )}
+                        <Line type="monotone" dataKey="traditionalBalance" stroke="#141414" strokeWidth={3} dot={false} />
+                        <Line type="monotone" dataKey="rothBalance" stroke="#F27D26" strokeWidth={3} dot={false} />
+                        <Line type="monotone" dataKey="brokerageBalance" stroke="#6366F1" strokeWidth={3} dot={false} />
+                        {hasNqdc && (
+                          <Line type="monotone" dataKey="nqdcBalance" stroke="#0D9488" strokeWidth={3} dot={false} />
+                        )}
+                        <Line type="monotone" dataKey="inflationRef" stroke="#141414" strokeWidth={2} strokeDasharray="5 5" dot={false} />
+                        {lockedAge !== null && lockedAge <= chartMaxAge && (
+                          <ReferenceLine 
+                            x={lockedAge} 
+                            stroke="#141414" 
+                            strokeWidth={2} 
+                            strokeOpacity={0.8}
+                          />
+                        )}
+                        {params.events.filter(event => event.age <= chartMaxAge).map(event => (
+                          <ReferenceLine
+                            key={event.id}
+                            x={event.age}
+                            stroke={event.type === 'expense' ? '#EF4444' : '#059669'}
+                            strokeOpacity={hoveredData?.age === event.age ? 0.8 : 0.4}
+                            strokeWidth={hoveredData?.age === event.age ? 3 : 2}
+                          />
+                        ))}
+                        {params.events.filter(event => event.age <= chartMaxAge).map(event => {
+                          const dataPoint = visibleYears.find(y => y.age === event.age);
+                          if (!dataPoint) return null;
+                          const isHovered = hoveredData?.age === event.age;
+                          return (
+                            <ReferenceDot
+                              key={event.id}
+                              x={event.age}
+                              y={dataPoint.totalBalance}
+                              r={isHovered ? 8 : 6}
+                              fill={event.type === 'expense' ? '#EF4444' : '#059669'}
+                              stroke="white"
+                              strokeWidth={2}
+                              label={isHovered ? {
+                                value: `${event.name}: ${formatCurrency(Math.abs(event.amount))}`,
+                                position: 'top',
+                                fill: event.type === 'expense' ? '#EF4444' : '#059669',
+                                fontSize: 12,
+                                fontWeight: 'bold',
+                                offset: 15
+                              } : undefined}
+                            />
+                          );
+                        })}
+                        {firstPenaltyAge && firstPenaltyAge <= chartMaxAge && (
+                          <ReferenceLine 
+                            x={firstPenaltyAge} 
+                            stroke="#EF4444" 
+                            strokeDasharray="3 3"
+                            label={(props: any) => {
+                              const { viewBox } = props;
+                              return (
+                                <g className="cursor-help" title="Early Withdrawal Penalty Detected: A 10% federal penalty is applied to Traditional withdrawals before age 59.5.">
+                                  <circle cx={viewBox.x} cy={viewBox.y + viewBox.height - 15} r="10" fill="#EF4444" />
+                                  <text x={viewBox.x} y={viewBox.y + viewBox.height - 10} textAnchor="middle" fill="white" fontSize="14" fontWeight="bold">!</text>
+                                </g>
+                              );
+                            }}
+                          />
+                        )}
+                      </LineChart>
                     </ResponsiveContainer>
                   </div>
+                  {renderChartExpandButton()}
                 </div>
 
                 {/* Detail Section Below Chart (Desktop) */}
@@ -1603,37 +2196,55 @@ export default function App() {
                             </button>
                           </div>
                         </div>
+                        <div className="space-y-1 py-1">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className="text-sm font-bold text-[#141414]">Total Assets</span>
+                            <span className="text-lg font-black text-[#141414] tabular-nums">{formatCurrency(hoveredData.totalBalance)}</span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[#141414]/50">
+                            <AppTooltip content="Shows your total assets in today's dollars and what $1.00 today is worth in that year after inflation.">
+                              <span className="cursor-help border-b border-dotted border-[#141414]/15">
+                                Purchasing Power ($1 = ${hoveredData.purchasingPower.toFixed(2)})
+                              </span>
+                            </AppTooltip>
+                            <span className="font-semibold text-[#141414]/65 tabular-nums">
+                              {formatCurrency(hoveredData.totalBalance * hoveredData.purchasingPower)} today
+                            </span>
+                          </div>
+                        </div>
                         <div className="grid grid-cols-1 gap-3">
                           <div className="p-3 bg-[#141414]/5 rounded-xl border border-[#141414]/5">
                             <div className="flex items-center gap-2 mb-1">
                               <div className="w-2.5 h-2.5 rounded-full bg-[#141414]" />
                               <p className="text-[10px] font-bold text-[#141414]/40 uppercase tracking-wider">Traditional</p>
                             </div>
-                            <p className="text-lg font-bold">{formatCurrency(hoveredData.traditionalBalance)}</p>
+                            <p className="text-lg font-bold tabular-nums">{formatCurrency(hoveredData.traditionalBalance)}</p>
                           </div>
                           <div className="p-3 bg-[#F27D26]/5 rounded-xl border border-[#F27D26]/10">
                             <div className="flex items-center gap-2 mb-1">
                               <div className="w-2.5 h-2.5 rounded-full bg-[#F27D26]" />
                               <p className="text-[10px] font-bold text-[#F27D26]/40 uppercase tracking-wider">Roth</p>
                             </div>
-                            <p className="text-lg font-bold text-[#F27D26]">{formatCurrency(hoveredData.rothBalance)}</p>
+                            <p className="text-lg font-bold text-[#F27D26] tabular-nums">{formatCurrency(hoveredData.rothBalance)}</p>
                           </div>
                           <div className="p-3 bg-[#6366F1]/5 rounded-xl border border-[#6366F1]/10">
                             <div className="flex items-center gap-2 mb-1">
                               <div className="w-2.5 h-2.5 rounded-full bg-[#6366F1]" />
                               <p className="text-[10px] font-bold text-[#6366F1]/40 uppercase tracking-wider">Brokerage</p>
                             </div>
-                            <p className="text-lg font-bold text-[#6366F1]">{formatCurrency(hoveredData.brokerageBalance)}</p>
+                            <p className="text-lg font-bold text-[#6366F1] tabular-nums">{formatCurrency(hoveredData.brokerageBalance)}</p>
                           </div>
-                          <div className="p-3 bg-transparent rounded-xl border-2 border-dotted border-[#141414]/10">
-                            <div className="flex items-center gap-1.5 mb-1">
-                              <div className="w-2.5 h-2.5 rounded-full border-2 border-dotted border-[#141414]" />
-                              <AppTooltip content="Shows how much $1.00 today will buy in the future. As prices rise, your money's value decreases.">
-                                <p className="text-[10px] font-bold text-[#141414]/40 uppercase tracking-wider cursor-help border-b border-dotted border-[#141414]/10">Purchasing Power</p>
-                              </AppTooltip>
+                          {(hasNqdc || hoveredData.nqdcBalance > 0) && (
+                            <div className="p-3 bg-[#0D9488]/5 rounded-xl border border-[#0D9488]/15">
+                              <div className="flex items-center gap-2 mb-1">
+                                <div className="w-2.5 h-2.5 rounded-full bg-[#0D9488]" />
+                                <AppTooltip content="Remaining Nonqualified Deferred Compensation balance. Compounds at market return; both principal and growth are taxed as ordinary income when distributed.">
+                                  <p className="text-[10px] font-bold text-[#0D9488]/70 uppercase tracking-wider cursor-help border-b border-dotted border-[#0D9488]/25">NQDC</p>
+                                </AppTooltip>
+                              </div>
+                              <p className="text-lg font-bold text-[#0D9488] tabular-nums">{formatCurrency(hoveredData.nqdcBalance || 0)}</p>
                             </div>
-                            <p className="text-lg font-bold text-[#141414]/60">$1.00 today = ${hoveredData.purchasingPower.toFixed(2)}</p>
-                          </div>
+                          )}
                         </div>
                       </div>
 
@@ -1647,7 +2258,7 @@ export default function App() {
                           <div className="flex flex-col py-3 border-b border-[#141414]/10">
                             <div className="flex justify-between items-center mb-2">
                               <span className="text-sm font-bold text-[#141414]">Total Gross Income</span>
-                              <span className="text-sm font-black text-[#141414]">{formatCurrency(hoveredData.income + hoveredData.rmdAmount + hoveredData.withdrawnFromTraditional + hoveredData.ssIncome + hoveredData.qualifiedDividends + hoveredData.ordinaryDividends + (hoveredData.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0))}</span>
+                              <span className="text-sm font-black text-[#141414] tabular-nums">{formatCurrency(hoveredData.income + hoveredData.rmdAmount + (hoveredData.nqdcDistribution || 0) + hoveredData.withdrawnFromTraditional + hoveredData.ssIncome + hoveredData.qualifiedDividends + hoveredData.ordinaryDividends + (hoveredData.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0))}</span>
                             </div>
                             
                             <div className="bg-[#141414]/5 p-3 rounded-xl space-y-2">
@@ -1656,7 +2267,17 @@ export default function App() {
                                   <span className="text-[#141414]/50 font-bold uppercase tracking-tight flex items-center gap-2">
                                     <Briefcase className="w-3 h-3 text-[#141414]/30" /> W-2 Salary
                                   </span>
-                                  <span className="font-bold">{formatCurrency(hoveredData.income)}</span>
+                                  <span className="font-bold tabular-nums">{formatCurrency(hoveredData.income)}</span>
+                                </div>
+                              )}
+                              {hoveredData.nqdcDistribution > 0 && (
+                                <div className="flex justify-between items-center text-[11px] text-[#0D9488]">
+                                  <AppTooltip content="NQDC vested distribution under IRC Section 409A. Both deferred principal and accumulated investment growth are taxed 100% as ordinary income (never capital gains) with no 10% early withdrawal penalty.">
+                                    <span className="font-bold uppercase tracking-tight flex items-center gap-2 cursor-help border-b border-dotted border-[#0D9488]/30">
+                                      <Layers className="w-3 h-3 text-[#0D9488]/60" /> NQDC Distribution
+                                    </span>
+                                  </AppTooltip>
+                                  <span className="font-bold tabular-nums">{formatCurrency(hoveredData.nqdcDistribution)}</span>
                                 </div>
                               )}
                               {hoveredData.ssIncome > 0 && (
@@ -1664,7 +2285,7 @@ export default function App() {
                                   <span className="text-[#141414]/50 font-bold uppercase tracking-tight flex items-center gap-2">
                                     <Users className="w-3 h-3 text-[#141414]/30" /> Social Security
                                   </span>
-                                  <span className="font-bold">{formatCurrency(hoveredData.ssIncome)}</span>
+                                  <span className="font-bold tabular-nums">{formatCurrency(hoveredData.ssIncome)}</span>
                                 </div>
                               )}
                               {(hoveredData.rmdAmount > 0 || hoveredData.withdrawnFromTraditional > 0) && (
@@ -1672,7 +2293,7 @@ export default function App() {
                                   <span className="text-[#141414]/50 font-bold uppercase tracking-tight flex items-center gap-2">
                                     <History className="w-3 h-3 text-[#141414]/30" /> Retirement Distributions
                                   </span>
-                                  <span className="font-bold">{formatCurrency(hoveredData.rmdAmount + hoveredData.withdrawnFromTraditional)}</span>
+                                  <span className="font-bold tabular-nums">{formatCurrency(hoveredData.rmdAmount + hoveredData.withdrawnFromTraditional)}</span>
                                 </div>
                               )}
                               {(hoveredData.qualifiedDividends > 0 || hoveredData.ordinaryDividends > 0) && (
@@ -1680,7 +2301,7 @@ export default function App() {
                                   <span className="text-[#141414]/50 font-bold uppercase tracking-tight flex items-center gap-2">
                                     <TrendingUp className="w-3 h-3 text-[#141414]/30" /> Dividends & Interest
                                   </span>
-                                  <span className="font-bold">{formatCurrency(hoveredData.qualifiedDividends + hoveredData.ordinaryDividends)}</span>
+                                  <span className="font-bold tabular-nums">{formatCurrency(hoveredData.qualifiedDividends + hoveredData.ordinaryDividends)}</span>
                                 </div>
                               )}
                               {hoveredData.events?.filter((e: any) => e.type === 'inflow').map((e: any) => (
@@ -1688,7 +2309,7 @@ export default function App() {
                                   <span className="font-bold uppercase tracking-tight flex items-center gap-2">
                                     <Zap className="w-3 h-3 text-green-600/30" /> {e.name}
                                   </span>
-                                  <span className="font-black">{formatCurrency(Math.abs(e.amount))}</span>
+                                  <span className="font-black tabular-nums">{formatCurrency(Math.abs(e.amount))}</span>
                                 </div>
                               ))}
                             </div>
@@ -1797,59 +2418,111 @@ export default function App() {
                           </div>
                           
                           <div className="pt-2 border-t border-[#141414]/10">
-                            <div className="flex justify-between items-center mb-1">
-                              <span className="text-sm font-bold">Net Savings</span>
-                              <span className={`text-sm font-bold ${hoveredData.income + hoveredData.ssIncome + hoveredData.rmdAmount + hoveredData.withdrawnFromTraditional + hoveredData.qualifiedDividends + hoveredData.ordinaryDividends + (hoveredData.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0) - hoveredData.spending - hoveredData.taxPaid >= 0 ? 'text-green-600' : 'text-red-500'}`}>
-                                {formatCurrency(hoveredData.income + hoveredData.ssIncome + hoveredData.rmdAmount + hoveredData.withdrawnFromTraditional + hoveredData.qualifiedDividends + hoveredData.ordinaryDividends + (hoveredData.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0) - hoveredData.spending - hoveredData.taxPaid)}
-                              </span>
-                            </div>
+                            {(() => {
+                              const netVal =
+                                hoveredData.income +
+                                hoveredData.ssIncome +
+                                hoveredData.rmdAmount +
+                                (hoveredData.nqdcDistribution || 0) +
+                                hoveredData.withdrawnFromTraditional +
+                                hoveredData.qualifiedDividends +
+                                hoveredData.ordinaryDividends +
+                                (hoveredData.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0) -
+                                hoveredData.spending -
+                                hoveredData.taxPaid;
+                              const liquidSurplus = netVal - (hoveredData.traditional401kContribution || 0) - (hoveredData.nqdcContribution || 0);
+                              const brokSurplus = Math.max(0, liquidSurplus - (hoveredData.megaRothContribution || 0));
+                              const fundingSources = getGapFundingSources(hoveredData, params.avoidEarlyPenalty);
+                              const totalFunded = fundingSources.reduce((acc, s) => acc + s.amount, 0);
+                              const hasWithdrawals = fundingSources.length > 0;
 
-                            <div className="space-y-1.5 mt-2">
-                              {hoveredData.traditional401kContribution > 0 && (
-                                <div className="flex justify-between items-center text-xs text-[#141414]/60">
-                                  <div className="flex items-center gap-1.5">
-                                    <div className="w-1.5 h-1.5 rounded-full bg-[#141414]" />
-                                    <span>Traditional 401(k)</span>
+                              return (
+                                <>
+                                  <div className="flex justify-between items-center mb-1">
+                                    <span className="text-sm font-bold">Net Savings</span>
+                                    <span className={`text-sm font-bold tabular-nums ${netVal >= 0 ? 'text-green-600' : 'text-red-500'}`}>
+                                      {formatCurrency(netVal)}
+                                    </span>
                                   </div>
-                                  <span className="font-bold">{formatCurrency(hoveredData.traditional401kContribution)}</span>
-                                </div>
-                              )}
-                              {hoveredData.megaRothContribution > 0 && (
-                                <div className="flex justify-between items-center text-xs text-[#F27D26]">
-                                  <div className="flex items-center gap-1.5">
-                                    <div className="w-1.5 h-1.5 rounded-full bg-[#F27D26]" />
-                                    <span>Mega Backdoor Roth</span>
-                                  </div>
-                                  <span className="font-bold">{formatCurrency(hoveredData.megaRothContribution)}</span>
-                                </div>
-                              )}
-                              {(() => {
-                                const netVal = hoveredData.income + hoveredData.ssIncome + hoveredData.rmdAmount + hoveredData.withdrawnFromTraditional + hoveredData.qualifiedDividends + hoveredData.ordinaryDividends + (hoveredData.events?.filter((e: any) => e.type === 'inflow').reduce((acc: number, e: any) => acc + Math.abs(e.amount), 0) || 0) - hoveredData.spending - hoveredData.taxPaid;
-                                const brokSurplus = Math.max(0, netVal - (hoveredData.megaRothContribution || 0));
-                                
-                                if (netVal >= 0) {
-                                  return brokSurplus > 0 ? (
-                                    <div className="flex justify-between items-center text-xs text-[#6366F1]">
-                                      <div className="flex items-center gap-1.5">
-                                        <div className="w-1.5 h-1.5 rounded-full bg-[#6366F1]" />
-                                        <span>Brokerage Investment</span>
+
+                                  <div className="space-y-1.5 mt-2">
+                                    {hoveredData.traditional401kContribution > 0 && (
+                                      <div className="flex justify-between items-center text-xs text-[#141414]/60">
+                                        <div className="flex items-center gap-1.5">
+                                          <div className="w-1.5 h-1.5 rounded-full bg-[#141414]" />
+                                          <span>Traditional 401(k)</span>
+                                        </div>
+                                        <span className="font-bold tabular-nums">{formatCurrency(hoveredData.traditional401kContribution)}</span>
                                       </div>
-                                      <span className="font-bold">{formatCurrency(brokSurplus)}</span>
-                                    </div>
-                                  ) : null;
-                                }
-                                
-                                return (
-                                  <p className="text-[10px] text-[#141414]/40 italic leading-tight mt-2">
-                                    Gap funded via: {[
-                                      hoveredData.withdrawnFromBrokerage > 0 ? "Brokerage" : null,
-                                      hoveredData.withdrawnFromTraditional > 0 ? "Traditional" : null,
-                                      hoveredData.withdrawnFromRoth > 0 ? "Roth" : null
-                                    ].filter(Boolean).join(" → ")}
-                                  </p>
-                                );
-                              })()}
-                            </div>
+                                    )}
+                                    {hoveredData.nqdcContribution > 0 && (
+                                      <div className="flex justify-between items-center text-xs text-[#0D9488]">
+                                        <div className="flex items-center gap-1.5">
+                                          <div className="w-1.5 h-1.5 rounded-full bg-[#0D9488]" />
+                                          <span>NQDC Deferral (Pre-Tax)</span>
+                                        </div>
+                                        <span className="font-bold tabular-nums">{formatCurrency(hoveredData.nqdcContribution)}</span>
+                                      </div>
+                                    )}
+                                    {hoveredData.megaRothContribution > 0 && (
+                                      <div className="flex justify-between items-center text-xs text-[#F27D26]">
+                                        <div className="flex items-center gap-1.5">
+                                          <div className="w-1.5 h-1.5 rounded-full bg-[#F27D26]" />
+                                          <span>Mega Backdoor Roth</span>
+                                        </div>
+                                        <span className="font-bold tabular-nums">{formatCurrency(hoveredData.megaRothContribution)}</span>
+                                      </div>
+                                    )}
+                                    {brokSurplus > 0 && !hasWithdrawals && (
+                                      <div className="flex justify-between items-center text-xs text-[#6366F1]">
+                                        <div className="flex items-center gap-1.5">
+                                          <div className="w-1.5 h-1.5 rounded-full bg-[#6366F1]" />
+                                          <span>Brokerage Investment</span>
+                                        </div>
+                                        <span className="font-bold tabular-nums">{formatCurrency(brokSurplus)}</span>
+                                      </div>
+                                    )}
+                                    {hasWithdrawals && (
+                                      <div className="space-y-1.5 pt-2 mt-2 border-t border-[#141414]/10">
+                                        <div className="flex justify-between items-center">
+                                          <div className="flex items-center gap-1.5">
+                                            <span className="text-sm font-bold text-[#141414]">Gap Funded</span>
+                                            {params.avoidEarlyPenalty && hoveredData.age < 59.5 && (
+                                              <AppTooltip content="Avoid 401k Early Penalty is enabled (under age 59.5), so Roth is drawn before Traditional.">
+                                                <span className="text-[10px] font-medium text-[#F27D26] cursor-help border-b border-dotted border-[#F27D26]/40">
+                                                  Penalty-avoid
+                                                </span>
+                                              </AppTooltip>
+                                            )}
+                                          </div>
+                                          <span className="text-sm font-bold text-[#141414] tabular-nums">
+                                            {formatCurrency(totalFunded)}
+                                          </span>
+                                        </div>
+                                        {fundingSources.map((source, idx) => (
+                                          <div
+                                            key={source.key}
+                                            className="flex justify-between items-center text-xs"
+                                            style={{ color: source.color }}
+                                          >
+                                            <div className="flex items-center gap-1.5">
+                                              <span
+                                                className="w-3.5 h-3.5 rounded-full text-[9px] font-bold text-white flex items-center justify-center shrink-0 tabular-nums"
+                                                style={{ backgroundColor: source.color }}
+                                              >
+                                                {idx + 1}
+                                              </span>
+                                              <span>{source.label}</span>
+                                            </div>
+                                            <span className="font-bold tabular-nums">{formatCurrency(source.amount)}</span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                </>
+                              );
+                            })()}
                             {hoveredData.earlyWithdrawalPenalty > 0 && (
                               <div className="mt-2 p-2 bg-red-50 rounded-lg border border-red-100">
                                 <div className="flex items-center gap-1.5 text-red-600 mb-0.5">
@@ -1873,32 +2546,162 @@ export default function App() {
               {/* Planned Events Section removed per user request */}
 
               <div className="bg-white p-8 rounded-2xl border border-[#141414]/5 shadow-sm">
+                <div className="flex items-center justify-between mb-6">
+                  <div>
+                    <h3 className="text-lg font-bold tracking-tight">Annual Tax Obligation</h3>
+                    <p className="text-[10px] text-[#141414]/40 font-bold uppercase tracking-widest mt-0.5">Federal tax breakdown by age</p>
+                  </div>
+                </div>
+                <div className="flex items-stretch gap-2 h-[240px]">
+                  <div className="flex-1 min-w-0 h-full">
+                    <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={0}>
+                      <BarChart 
+                        data={visibleYears}
+                        margin={{ top: 10, right: 8, left: 0, bottom: 0 }}
+                        onMouseMove={(e: any) => {
+                          if (lockedAge === null && e && e.activeLabel) {
+                            const dataPoint = visibleYears.find(y => y.age === e.activeLabel);
+                            if (dataPoint) setHoveredData(dataPoint);
+                          }
+                        }}
+                        onClick={(e: any) => {
+                          if (e && e.activeLabel) {
+                            setLockedAge(prev => prev === e.activeLabel ? null : e.activeLabel);
+                          }
+                        }}
+                        onMouseLeave={() => {
+                          if (lockedAge === null) setHoveredData(defaultYearData);
+                        }}
+                        onTouchMove={(e: any) => {
+                          if (lockedAge === null && e && e.activeLabel) {
+                            const dataPoint = visibleYears.find(y => y.age === e.activeLabel);
+                            if (dataPoint) setHoveredData(dataPoint);
+                          }
+                        }}
+                        onTouchEnd={() => {
+                          if (lockedAge === null) setHoveredData(defaultYearData);
+                        }}
+                      >
+                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#14141410" />
+                        <Tooltip 
+                          cursor={{ fill: '#141414', fillOpacity: 0.04 }}
+                          contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
+                          labelFormatter={(age) => `Age ${age}`}
+                          formatter={(v: number) => [formatCurrency(v), 'Tax Paid']}
+                        />
+                        <XAxis 
+                          dataKey="age" 
+                          type="number" 
+                          domain={['dataMin', 'dataMax']} 
+                          ticks={getXAxisTicks(visibleYears, false)}
+                          axisLine={false} 
+                          tickLine={false} 
+                          tick={{fontSize: 12}} 
+                        />
+                        <YAxis width={58} axisLine={false} tickLine={false} tick={{fontSize: 12}} tickFormatter={formatAxisCurrency} />
+                        {lockedAge !== null && lockedAge <= chartMaxAge && (
+                          <ReferenceLine 
+                            x={lockedAge} 
+                            stroke="#141414" 
+                            strokeWidth={2} 
+                            strokeOpacity={0.8}
+                          />
+                        )}
+                        {params.enableGapYear && params.gapYearStartAge <= chartMaxAge && (
+                          <ReferenceArea 
+                            {...({
+                              x1: params.gapYearStartAge - 0.5,
+                              x2: Math.min(chartMaxAge, params.gapYearStartAge + params.gapYearDuration - 0.5),
+                              stroke: "none",
+                              fill: "#F27D26",
+                              fillOpacity: 0.05,
+                              label: { value: 'Roth Years', position: 'top', fontSize: 10, fill: '#F27D26', fontWeight: 'bold' }
+                            } as any)}
+                          />
+                        )}
+                        {nqdcPayoutRanges.filter(r => r.start <= chartMaxAge).map((range, idx) => (
+                          <ReferenceArea
+                            key={`desktop-tax-nqdc-${range.start}-${range.end}`}
+                            {...({
+                              x1: range.start - 0.5,
+                              x2: Math.min(chartMaxAge, range.end + 0.5),
+                              stroke: "none",
+                              fill: "#0D9488",
+                              fillOpacity: 0.08,
+                              label: idx === 0
+                                ? { value: 'NQDC Payout', position: 'insideTopRight', fontSize: 10, fill: '#0D9488', fontWeight: 'bold' }
+                                : undefined
+                            } as any)}
+                          />
+                        ))}
+                        <Bar dataKey="taxPaid" fill="#141414" radius={[2, 2, 0, 0]} name="Tax Paid" />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                  {renderChartExpandButton()}
+                </div>
+              </div>
+
+              <div className="bg-white p-8 rounded-2xl border border-[#141414]/5 shadow-sm">
                 <h3 className="text-lg font-bold tracking-tight mb-6">RMD Impact</h3>
-                <div className="h-[300px]">
-                  <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={0}>
-                    <LineChart data={results.years.filter(y => y.age >= 70)}>
-                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#14141410" />
-                      <XAxis 
-                        dataKey="age" 
-                        axisLine={false} 
-                        tickLine={false} 
-                        tick={{fontSize: 12}} 
-                        ticks={getXAxisTicks(results.years.filter(y => y.age >= 70), false)}
-                      />
-                      <YAxis axisLine={false} tickLine={false} tick={{fontSize: 12}} tickFormatter={(v) => `$${v/1000}k`} />
-                      <ReferenceLine 
-                        x={73} 
-                        stroke="#141414" 
-                        strokeDasharray="3 3" 
-                        label={{ value: 'RMD Start', position: 'insideTopLeft', fontSize: 10, fill: '#141414', fontWeight: 'bold' }} 
-                      />
-                      <Tooltip 
-                        contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
-                        formatter={(v: number) => formatCurrency(v)}
-                      />
-                      <Line type="monotone" dataKey="rmdAmount" stroke="#F27D26" strokeWidth={3} dot={false} name="RMD Amount" />
-                    </LineChart>
-                  </ResponsiveContainer>
+                <div className="flex items-stretch gap-2 h-[300px]">
+                  <div className="flex-1 min-w-0 h-full">
+                    <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={0}>
+                      <LineChart 
+                        data={visibleYears}
+                        margin={{ top: 10, right: 8, left: 0, bottom: 0 }}
+                        onMouseMove={(e: any) => {
+                          if (lockedAge === null && e && e.activeLabel) {
+                            const dataPoint = visibleYears.find(y => y.age === e.activeLabel);
+                            if (dataPoint) setHoveredData(dataPoint);
+                          }
+                        }}
+                        onClick={(e: any) => {
+                          if (e && e.activeLabel) {
+                            setLockedAge(prev => prev === e.activeLabel ? null : e.activeLabel);
+                          }
+                        }}
+                        onMouseLeave={() => {
+                          if (lockedAge === null) setHoveredData(defaultYearData);
+                        }}
+                      >
+                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#14141410" />
+                        <XAxis 
+                          dataKey="age" 
+                          type="number"
+                          domain={['dataMin', 'dataMax']}
+                          axisLine={false} 
+                          tickLine={false} 
+                          tick={{fontSize: 12}} 
+                          ticks={getXAxisTicks(visibleYears, false)}
+                        />
+                        <YAxis width={58} axisLine={false} tickLine={false} tick={{fontSize: 12}} tickFormatter={formatAxisCurrency} />
+                        {73 <= chartMaxAge && (
+                          <ReferenceLine 
+                            x={73} 
+                            stroke="#141414" 
+                            strokeDasharray="3 3" 
+                            label={{ value: 'RMD Start', position: 'insideTopLeft', fontSize: 10, fill: '#141414', fontWeight: 'bold' }} 
+                          />
+                        )}
+                        {lockedAge !== null && lockedAge <= chartMaxAge && (
+                          <ReferenceLine 
+                            x={lockedAge} 
+                            stroke="#141414" 
+                            strokeWidth={2} 
+                            strokeOpacity={0.8}
+                          />
+                        )}
+                        <Tooltip 
+                          contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
+                          labelFormatter={(age) => `Age ${age}`}
+                          formatter={(v: number) => [formatCurrency(v), 'RMD Amount']}
+                        />
+                        <Line type="monotone" dataKey="rmdAmount" stroke="#F27D26" strokeWidth={3} dot={false} name="RMD Amount" />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                  {renderChartExpandButton()}
                 </div>
                 <p className="text-xs text-[#141414]/40 mt-4">RMDs are mandatory withdrawals that can push you into higher tax brackets.</p>
               </div>
@@ -1912,10 +2715,10 @@ export default function App() {
             activeTab === 'education' ? "block" : "hidden"
           )}>
             <section>
-              <h2 className="text-3xl font-bold tracking-tight mb-6">Strategic Financial Planning</h2>
+              <h2 className="text-3xl font-bold tracking-tight mb-6">Comprehensive Financial Planning &amp; Forecasting</h2>
               <p className="text-lg text-[#141414]/60 leading-relaxed max-w-3xl">
-                For high-income earners, the "Tax Bomb" of Required Minimum Distributions (RMDs) is a significant risk. 
-                By strategically using gap years and Roth conversions, you can dramatically reduce your lifetime tax burden.
+                Long-term wealth depends on how income, spending, market growth, inflation, and federal taxes interact across every stage of life. 
+                Decumulate forecasts your full financial trajectory—from peak earning years through retirement drawdown and estate transfer—with optional levers like Roth conversions, gap years, and deferred compensation plans.
               </p>
             </section>
 
@@ -1928,26 +2731,26 @@ export default function App() {
                 <h3 className="text-xl font-bold tracking-tight mb-4">Understanding RMDs</h3>
                 <div className="space-y-4 text-[#141414]/60 text-sm leading-relaxed">
                   <p>
-                    Required Minimum Distributions (RMDs) are mandatory withdrawals from traditional 401(k) and IRA accounts starting at age 73.
+                    Required Minimum Distributions (RMDs) are mandatory taxable withdrawals from Traditional 401(k) and IRA accounts beginning at age 73.
                   </p>
                   <p>
-                    If your balances are large, RMDs can exceed your actual spending needs, forcing you into high tax brackets and potentially increasing Medicare premiums (IRMAA).
+                    When pre-tax balances compound for decades, RMDs can exceed your actual spending needs—pushing later-life income into higher tax brackets and potentially triggering Medicare IRMAA surcharges.
                   </p>
                 </div>
               </div>
 
-              {/* The Roth Conversion Ladder */}
+              {/* Gap Years & Roth Conversions */}
               <div className="bg-white p-8 rounded-3xl border border-[#141414]/5 shadow-sm hover:shadow-md transition-shadow group">
                 <div className="w-12 h-12 bg-[#141414]/5 rounded-2xl flex items-center justify-center mb-6 group-hover:bg-[#141414] group-hover:text-white transition-colors">
                   <TrendingUp className="w-6 h-6" />
                 </div>
-                <h3 className="text-xl font-bold tracking-tight mb-4">Conversion Strategy</h3>
+                <h3 className="text-xl font-bold tracking-tight mb-4">Gap Years &amp; Roth Conversions</h3>
                 <div className="space-y-4 text-[#141414]/60 text-sm leading-relaxed">
                   <p>
-                    A Roth conversion involves moving money from a Traditional IRA to a Roth IRA. You pay taxes now to enjoy tax-free growth and no future RMDs.
+                    As an optional strategy module, you can model moving funds from Traditional accounts into Roth accounts—paying tax now in exchange for tax-free compounding and smaller future RMDs.
                   </p>
                   <p>
-                    The "Gap Year" strategy leverages low-income years to perform these conversions at the lowest possible tax brackets.
+                    Pairing conversions with early retirement or lower-income "Gap Year" windows lets you test whether filling lower brackets today improves your lifetime after-tax outcome.
                   </p>
                 </div>
               </div>
@@ -1960,26 +2763,26 @@ export default function App() {
                 <h3 className="text-xl font-bold tracking-tight mb-4">Tax Diversification</h3>
                 <div className="space-y-4 text-[#141414]/60 text-sm leading-relaxed">
                   <p>
-                    While Traditional accounts look larger on paper, Roth accounts provide "clean" dollars that aren't subject to future tax hikes.
+                    A dollar in a Traditional IRA, Roth account, taxable Brokerage, or NQDC plan carries a very different after-tax value depending on when and how it is spent.
                   </p>
                   <p>
-                    By having assets in different "buckets" (Roth, Traditional, Brokerage), you gain maximum flexibility in how you fund your lifestyle.
+                    Balancing assets across tax-deferred, tax-free, and capital-gains buckets gives you control over your annual tax bill and flexibility as spending needs evolve.
                   </p>
                 </div>
               </div>
 
-              {/* Backdoor Roth IRA */}
+              {/* 401(k) & Mega Backdoor Roth */}
               <div className="bg-white p-8 rounded-3xl border border-[#141414]/5 shadow-sm hover:shadow-md transition-shadow group">
                 <div className="w-12 h-12 bg-[#141414]/5 rounded-2xl flex items-center justify-center mb-6 group-hover:bg-[#141414] group-hover:text-white transition-colors">
                   <Key className="w-6 h-6" />
                 </div>
-                <h3 className="text-xl font-bold tracking-tight mb-4">Backdoor Roth IRA</h3>
+                <h3 className="text-xl font-bold tracking-tight mb-4">401(k) &amp; Mega Backdoor Roth</h3>
                 <div className="space-y-4 text-[#141414]/60 text-sm leading-relaxed">
                   <p>
-                    If your income is too high to contribute directly to a Roth IRA, you can use the "Backdoor" method: contribute to a non-deductible Traditional IRA, then immediately convert it to Roth.
+                    During working years, pre-tax 401(k) deferrals lower your current taxable income, while after-tax Mega Backdoor Roth contributions channel extra savings directly into tax-free growth under IRS 415(c) limits.
                   </p>
                   <p>
-                    This tool helps you visualize how these small annual moves, combined with large "Gap Year" conversions, can shift your entire portfolio's tax profile.
+                    Decumulate indexes both limits for inflation, scales them by filing status, and tracks age 50+ and 60–63 catch-up milestones automatically.
                   </p>
                 </div>
               </div>
@@ -1989,31 +2792,48 @@ export default function App() {
                 <div className="w-12 h-12 bg-[#141414]/5 rounded-2xl flex items-center justify-center mb-6 group-hover:bg-[#141414] group-hover:text-white transition-colors">
                   <Briefcase className="w-6 h-6" />
                 </div>
-                <h3 className="text-xl font-bold tracking-tight mb-4">Sources of Income</h3>
+                <h3 className="text-xl font-bold tracking-tight mb-4">Income &amp; Cash-Flow Streams</h3>
                 <div className="space-y-4 text-[#141414]/60 text-sm leading-relaxed">
                   <p>
-                    The simulation tracks three primary income streams: <strong>W-2 Income</strong> (wages), <strong>Social Security</strong>, and <strong>RMDs</strong>.
+                    Every year of the forecast coordinates <strong>W-2 Wages</strong>, <strong>Social Security</strong>, <strong>Dividends</strong>, <strong>RMDs</strong>, <strong>NQDC Payouts</strong>, and custom <strong>Financial Events</strong>.
                   </p>
                   <p>
-                    During "Gap Years", W-2 income is replaced by a lower amount, creating a tax window for efficient Roth conversions.
+                    You can inspect any age on the timeline to see exactly how your income, taxes, spending, and portfolio inflows or withdrawals balance out.
                   </p>
                 </div>
               </div>
 
+              {/* Savings & Drawdown Hierarchy */}
               <div className="bg-white p-8 rounded-3xl border border-[#141414]/5 shadow-sm">
                 <div className="w-12 h-12 bg-[#141414]/5 rounded-2xl flex items-center justify-center mb-6">
                   <Layers className="w-6 h-6" />
                 </div>
-                <h3 className="text-xl font-bold tracking-tight mb-4">Excess Savings Logic</h3>
+                <h3 className="text-xl font-bold tracking-tight mb-4">Savings &amp; Drawdown Order</h3>
                 <div className="space-y-4 text-[#141414]/60 text-sm leading-relaxed">
                   <p>
-                    When your annual income exceeds your spending and taxes, the simulation automatically saves the surplus. The <strong>Saving Hierarchy</strong> follows standard financial optimization:
+                    When cash flow is positive, surpluses flow automatically into your accounts in priority order:
                   </p>
                   <ol className="list-decimal pl-5 space-y-2">
-                    <li><strong>Traditional 401(k):</strong> Contributions up to your limit reduce your taxable income dollar-for-dollar.</li>
-                    <li><strong>Mega Backdoor Roth:</strong> After-tax contributions are shifted into your Roth balance for tax-free growth.</li>
-                    <li><strong>Brokerage:</strong> Any remaining surplus is invested in your taxable brokerage account.</li>
+                    <li><strong>Traditional 401(k):</strong> Pre-tax deferrals reduce taxable income dollar-for-dollar.</li>
+                    <li><strong>Mega Backdoor Roth:</strong> After-tax surplus builds tax-free Roth capital.</li>
+                    <li><strong>Brokerage:</strong> Remaining surplus invests in taxable equities and funds future spending gaps first.</li>
                   </ol>
+                </div>
+              </div>
+
+              {/* NQDC Plan (IRC 409A) */}
+              <div className="bg-white p-8 rounded-3xl border border-[#0D9488]/15 shadow-sm hover:shadow-md transition-shadow group">
+                <div className="w-12 h-12 bg-[#0D9488]/10 text-[#0D9488] rounded-2xl flex items-center justify-center mb-6 group-hover:bg-[#0D9488] group-hover:text-white transition-colors">
+                  <ShieldCheck className="w-6 h-6" />
+                </div>
+                <h3 className="text-xl font-bold tracking-tight mb-4">NQDC Plan Strategy (409A)</h3>
+                <div className="space-y-4 text-[#141414]/60 text-sm leading-relaxed">
+                  <p>
+                    A <strong>Nonqualified Deferred Compensation (NQDC)</strong> plan lets high earners stack multi-year pre-tax salary deferrals above 401(k) limits, compounding at market returns with zero annual dividend drag until vesting.
+                  </p>
+                  <p>
+                    <strong>Critical Tax Trade-off:</strong> Under IRC Section 409A, <strong>both principal and all investment growth are taxed as ordinary income</strong> upon distribution—never at capital gains rates. However, NQDC payouts carry <strong>no 10% early withdrawal penalty</strong> before age 59½, making 5- or 10-year schedules an effective bridge for early retirement or lower-income years.
+                  </p>
                 </div>
               </div>
             </div>
@@ -2023,46 +2843,46 @@ export default function App() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
                 <div className="space-y-6">
                   <p className="text-[#141414]/60 text-sm leading-relaxed">
-                    It is a common misconception that minimizing taxes always maximizes wealth. In this simulation, you may notice that increasing your "Gap Years" or conversion amounts can actually lead to a lower final balance. This happens for four primary reasons:
+                    Minimizing taxes in any single year does not always maximize lifetime net worth or real purchasing power. When stress-testing retirement timelines, deferred compensation, or optional Roth conversions, keep three core dynamics in mind:
                   </p>
                   <ul className="space-y-4">
                     <li className="flex gap-3">
                       <div className="w-5 h-5 rounded-full bg-[#141414]/5 flex items-center justify-center text-[10px] font-bold shrink-0 mt-0.5">1</div>
                       <div>
-                        <p className="text-xs font-bold uppercase tracking-tight">The Income Gap</p>
-                        <p className="text-[#141414]/60 text-xs leading-relaxed">Choosing to take a "Gap Year" means sacrificing peak-earning W-2 income. The loss of millions in lifetime earnings often far outweighs the thousands saved in taxes.</p>
+                        <p className="text-xs font-bold uppercase tracking-tight">Earnings Horizon</p>
+                        <p className="text-[#141414]/60 text-xs leading-relaxed">Retiring earlier or taking an optional gap year reduces peak-earning contributions and compounding time, which often outweighs incremental tax savings.</p>
                       </div>
                     </li>
                     <li className="flex gap-3">
                       <div className="w-5 h-5 rounded-full bg-[#141414]/5 flex items-center justify-center text-[10px] font-bold shrink-0 mt-0.5">2</div>
                       <div>
-                        <p className="text-xs font-bold uppercase tracking-tight">Market Drag</p>
-                        <p className="text-[#141414]/60 text-xs leading-relaxed">When you pay taxes on a conversion today, that money is removed from your brokerage account. You lose the compound interest that money would have earned over the next 30 years.</p>
+                        <p className="text-xs font-bold uppercase tracking-tight">Opportunity Cost of Prepaying Tax</p>
+                        <p className="text-[#141414]/60 text-xs leading-relaxed">Paying taxes earlier—such as funding a Roth conversion from brokerage funds—reduces invested capital today. It only comes out ahead when future tax rates are meaningfully higher.</p>
                       </div>
                     </li>
                     <li className="flex gap-3">
                       <div className="w-5 h-5 rounded-full bg-[#141414]/5 flex items-center justify-center text-[10px] font-bold shrink-0 mt-0.5">3</div>
                       <div>
-                        <p className="text-xs font-bold uppercase tracking-tight">The 59.5 Rule</p>
-                        <p className="text-[#141414]/60 text-xs leading-relaxed">Starting gap years too early can force "Early Withdrawals" from Traditional accounts to cover living expenses, triggering a 10% federal penalty that drags down your total capital.</p>
+                        <p className="text-xs font-bold uppercase tracking-tight">Early Liquidity &amp; The 59½ Rule</p>
+                        <p className="text-[#141414]/60 text-xs leading-relaxed">Drawing from Traditional accounts before age 59½ triggers a 10% federal penalty. Building brokerage, Roth, or vested NQDC liquidity keeps early-retirement cash flow penalty-free.</p>
                       </div>
                     </li>
                   </ul>
                 </div>
                 <div className="bg-[#141414]/5 p-8 rounded-2xl border border-[#141414]/5">
-                  <h3 className="text-sm font-bold uppercase tracking-widest mb-4">How to Optimize</h3>
+                  <h3 className="text-sm font-bold uppercase tracking-widest mb-4">Forecasting Best Practices</h3>
                   <div className="space-y-4">
                     <div className="bg-white p-4 rounded-xl shadow-sm">
-                      <p className="text-xs font-bold mb-1">"Fill the Bracket"</p>
-                      <p className="text-[#141414]/60 text-[11px] leading-relaxed">Don't convert everything at once. Use the simulation to find a conversion amount that keeps your marginal tax rate at or below 22% or 24%.</p>
+                      <p className="text-xs font-bold mb-1">Track Purchasing Power</p>
+                      <p className="text-[#141414]/60 text-[11px] leading-relaxed">Compare projected balances in today's dollars alongside nominal totals to verify that your portfolio sustains real spending through decades of inflation.</p>
                     </div>
                     <div className="bg-white p-4 rounded-xl shadow-sm">
-                      <p className="text-xs font-bold mb-1">Target RMDs, Not Zero Tax</p>
-                      <p className="text-[#141414]/60 text-[11px] leading-relaxed">Your goal is to reduce RMDs enough so they don't push you into a higher bracket at age 73, not necessarily to eliminate them entirely at the cost of your current capital.</p>
+                      <p className="text-xs font-bold mb-1">Coordinate Tax Windows</p>
+                      <p className="text-[#141414]/60 text-[11px] leading-relaxed">Balance pre-tax deferrals (401k, NQDC) in peak earning years with Social Security timing, optional Roth conversions, and RMD management after age 73.</p>
                     </div>
                     <div className="bg-white p-4 rounded-xl shadow-sm">
-                      <p className="text-xs font-bold mb-1">Watch the "Net Savings"</p>
-                      <p className="text-[#141414]/60 text-[11px] leading-relaxed">Hover over the chart during gap years. If your net savings is deeply negative, you are depleting assets too fast. Adjust spending or duration to stabilize the curve.</p>
+                      <p className="text-xs font-bold mb-1">Inspect Transition Years</p>
+                      <p className="text-[#141414]/60 text-[11px] leading-relaxed">Pin key ages on the chart—retirement, NQDC vesting, Social Security start, or major one-time expenses—to verify net savings, marginal brackets, and drawdown order.</p>
                     </div>
                   </div>
                 </div>
@@ -2075,11 +2895,11 @@ export default function App() {
                   <ShieldAlert className="w-8 h-8 text-[#141414]" />
                 </div>
                 <div>
-                  <h3 className="text-xl font-bold mb-2">Your Privacy & Data Security</h3>
+                  <h3 className="text-xl font-bold mb-2">Your Privacy &amp; Data Security</h3>
                   <p className="text-[#141414]/60 text-sm leading-relaxed">
                     We believe financial planning should be private. All calculations are performed locally in your browser. 
                     Your balances, income, and personal details are <strong>never uploaded to a server</strong>, never saved in a database, 
-                    and never shared with third parties. When you refresh the page, all entered data is cleared.
+                    and never shared with third parties. Your inputs stay in your browser URL so you can bookmark or share scenarios locally.
                   </p>
                 </div>
               </div>
@@ -2147,10 +2967,10 @@ export default function App() {
 
                 {(() => {
                   const targetYear = results.years.find(y => y.age === legacyAge) || results.years[results.years.length - 1];
-                  const grossEstate = targetYear.brokerageBalance + targetYear.rothBalance + targetYear.traditionalBalance;
+                  const nqdcEstateBalance = targetYear.nqdcBalance || 0;
+                  const grossEstate = targetYear.brokerageBalance + targetYear.rothBalance + targetYear.traditionalBalance + nqdcEstateBalance;
                   
-                  // Calculate estimated heir tax rate using 10-year rule
-                  // We assume a 10-year equal distribution on top of baseline income
+                  // Calculate estimated heir tax rate using 10-year rule for Traditional IRA
                   const ANNUAL_DISTRIBUTION = targetYear.traditionalBalance / 10;
                   const HEIR_STATUS = 'Single';
                   
@@ -2163,11 +2983,29 @@ export default function App() {
                   const combinedTax = calculateTax(combinedTaxable, HEIR_STATUS, 1).tax;
                   
                   const annualAdditionalTax = combinedTax - baseTax;
-                  const totalEstimatedTax = annualAdditionalTax * 10;
-                  const HEIR_TAX_RATE = targetYear.traditionalBalance > 0 ? totalEstimatedTax / targetYear.traditionalBalance : 0.25;
+                  const tradEstimatedTax = annualAdditionalTax * 10;
+
+                  // Undistributed NQDC at death is Income in Respect of a Decedent (IRD) — ordinary income, no step-up in basis
+                  const nqdcCombinedTaxable = Math.max(0, heirBaseIncome + nqdcEstateBalance - STANDARD_DEDUCTION[HEIR_STATUS]);
+                  const nqdcEstimatedTax = nqdcEstateBalance > 0
+                    ? calculateTax(nqdcCombinedTaxable, HEIR_STATUS, 1).tax - baseTax
+                    : 0;
+
+                  const totalEstimatedTax = tradEstimatedTax + nqdcEstimatedTax;
+                  const totalTaxDeferredEstate = targetYear.traditionalBalance + nqdcEstateBalance;
+                  const HEIR_TAX_RATE = totalTaxDeferredEstate > 0 ? totalEstimatedTax / totalTaxDeferredEstate : 0.25;
                   
                   const estimatedHeirTax = totalEstimatedTax;
                   const netToHeirs = grossEstate - estimatedHeirTax;
+
+                  const pieData = [
+                    { name: 'Brokerage', value: targetYear.brokerageBalance, color: '#6366F1' },
+                    { name: 'Roth', value: targetYear.rothBalance, color: '#F27D26' },
+                    { name: 'Traditional', value: targetYear.traditionalBalance, color: '#141414' },
+                    ...(hasNqdc || nqdcEstateBalance > 0
+                      ? [{ name: 'NQDC', value: nqdcEstateBalance, color: '#0D9488' }]
+                      : []),
+                  ];
 
                   // Adaptive analysis logic
                   const conversionYears = results.years.filter(y => y.isConverting);
@@ -2194,7 +3032,9 @@ export default function App() {
                           <p className="text-2xl font-bold tabular-nums text-red-500">
                             {formatCurrency(estimatedHeirTax)}
                           </p>
-                          <p className="text-[10px] text-[#141414]/40 mt-1 italic">Est. {(HEIR_TAX_RATE * 100).toFixed(1)}% avg. tax on Traditional IRA assets (10-yr rule).</p>
+                          <p className="text-[10px] text-[#141414]/40 mt-1 italic">
+                            Est. {(HEIR_TAX_RATE * 100).toFixed(1)}% avg. tax on Traditional IRA (10-yr rule){nqdcEstateBalance > 0 ? ' + undistributed NQDC (IRD)' : ''}.
+                          </p>
                         </div>
                         <div className="bg-white p-6 rounded-2xl border border-[#141414]/5 shadow-sm">
                           <p className="text-[10px] uppercase tracking-widest text-[#141414]/40 font-bold mb-1">Net to Heirs (True Value)</p>
@@ -2212,11 +3052,7 @@ export default function App() {
                             <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={0}>
                               <PieChart>
                                 <Pie
-                                  data={[
-                                    { name: 'Brokerage', value: targetYear.brokerageBalance, color: '#6366F1' },
-                                    { name: 'Roth', value: targetYear.rothBalance, color: '#F27D26' },
-                                    { name: 'Traditional', value: targetYear.traditionalBalance, color: '#141414' },
-                                  ]}
+                                  data={pieData}
                                   cx="50%"
                                   cy="50%"
                                   innerRadius={60}
@@ -2224,9 +3060,9 @@ export default function App() {
                                   paddingAngle={5}
                                   dataKey="value"
                                 >
-                                  <Cell fill="#6366F1" />
-                                  <Cell fill="#F27D26" />
-                                  <Cell fill="#141414" />
+                                  {pieData.map((entry) => (
+                                    <Cell key={entry.name} fill={entry.color} />
+                                  ))}
                                 </Pie>
                                 <Tooltip 
                                   formatter={(value: number) => formatCurrency(value)}
@@ -2302,6 +3138,9 @@ export default function App() {
                               <p>
                                 <strong className="text-white">Roth Flexibility:</strong> Inherited Roth IRAs are tax-free and not subject to RMDs during the 10-year window, allowing for maximum compound growth.
                               </p>
+                              <p>
+                                <strong className="text-white">NQDC Plans (IRD):</strong> Undistributed NQDC balances receive no step-up in basis and are taxed as ordinary income (Income in Respect of a Decedent) to beneficiaries when paid out.
+                              </p>
                             </div>
                           </div>
                         </div>
@@ -2350,16 +3189,16 @@ export default function App() {
                       </div>
                       <ul className="space-y-4 text-sm text-[#141414]/60">
                         <li>
-                          <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Income:</strong> W-2 income grows annually by the "Annual Income Increase %" until retirement or gap years.</p>
+                          <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Income:</strong> W-2 income grows annually by the "Annual Income Increase %" until retirement (or adjusts during an optional gap-year window).</p>
                         </li>
                         <li>
                           <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Social Security:</strong> Assumes a full work history (since age 23) to estimate benefits. Benefits are adjusted for inflation annually.</p>
                         </li>
                         <li>
-                          <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Market:</strong> All account balances grow annually by the "Market Growth Rate %" (compounded).</p>
+                          <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Market:</strong> All account balances earn the same total annual "Market Growth Rate %" (compounded). For Brokerage accounts, price appreciation equals Market Growth Rate minus dividend yields so dividends are part of total return rather than double-counted.</p>
                         </li>
                         <li>
-                          <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Inflation:</strong> Spending needs, tax brackets, and standard deductions are adjusted annually by the "Inflation Rate %".</p>
+                          <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Inflation:</strong> Spending needs, tax brackets, standard deductions, and 401(k)/Mega Backdoor contributions and IRS limits are adjusted annually by the "Inflation Rate %".</p>
                         </li>
                       </ul>
                     </div>
@@ -2383,7 +3222,10 @@ export default function App() {
                           <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Dividends:</strong> Brokerage assets generate annual qualified and ordinary dividends. Ordinary dividends are taxed at regular income rates, while qualified dividends use the same "ladder" as LTCG (0%/15%/20%). Dividends are automatically reinvested, increasing the account's cost basis.</p>
                         </li>
                         <li>
-                          <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Penalties:</strong> A 10% early withdrawal penalty is applied to Traditional/Roth withdrawals before age 59.5.</p>
+                          <p><strong className="text-[#141414] text-xs uppercase tracking-tight">NQDC (IRC 409A):</strong> Pre-tax NQDC deferrals reduce ordinary income in each election's contribution year and compound as independent tranches at the market growth rate without dividend drag. Upon vesting, both principal and all investment earnings are taxed 100% as ordinary income (never short-term or long-term capital gains), count toward Social Security Combined Income, stack beneath LTCG brackets, and are exempt from the 10% early withdrawal penalty before age 59.5. For 5- and 10-year schedules, each tranche's remaining balance continues compounding independently with recalculating annual installments.</p>
+                        </li>
+                        <li>
+                          <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Penalties:</strong> A 10% early withdrawal penalty is applied to Traditional withdrawals before age 59.5 (NQDC distributions are exempt under IRC 409A).</p>
                         </li>
                       </ul>
                     </div>
@@ -2404,6 +3246,9 @@ export default function App() {
                           <p><strong className="text-[#141414] text-xs uppercase tracking-tight">RMDs:</strong> Calculated starting at age 73 using the IRS Uniform Lifetime Table (Divisor decreases annually).</p>
                         </li>
                         <li>
+                          <p><strong className="text-[#141414] text-xs uppercase tracking-tight">401(k) &amp; Mega Backdoor Indexing:</strong> Traditional 401(k) deferrals and Mega Backdoor Roth contributions adjust each working year with inflation and scale with filing status (1× per-individual limits for Single; 2× combined limits for Married Filing Jointly assuming two participating spouses). 2026 per-person baseline: $24,500 IRC 402(g) elective deferral ($49,000 MFJ) in $500 COLA steps, +$8,000 catch-up at age 50+ (+$16,000 MFJ), +$11,250 SECURE 2.0 super catch-up at ages 60–63 (+$22,500 MFJ), and $72,000 IRC 415(c) total plan limit ($144,000 MFJ) in $1,000 COLA steps. Catch-up deferrals sit above the 415(c) cap; enabling "Max IRS" automatically tracks these indexed limits and age catch-up milestones every year.</p>
+                        </li>
+                        <li>
                           <p><strong className="text-[#141414] text-xs uppercase tracking-tight">Conversions:</strong> Roth conversions are treated as taxable income and moved from Traditional to Roth accounts.</p>
                         </li>
                       </ul>
@@ -2421,7 +3266,7 @@ export default function App() {
                   <ul className="space-y-4 text-sm text-[#141414]/60">
                     <li className="flex gap-3">
                       <div className="w-1.5 h-1.5 rounded-full bg-[#F27D26] mt-1.5 shrink-0" />
-                      <p><strong>State Income Taxes:</strong> This simulation only considers Federal Income Tax. State taxes (ranging from 0% to 13%+) can significantly impact the net benefit of Roth conversions, especially if moving between high-tax and low-tax states.</p>
+                      <p><strong>State Income Taxes:</strong> This simulation models Federal Income Tax only. State taxes (ranging from 0% to 13%+) can significantly affect net cash flow, NQDC payouts, and the benefit of optional Roth conversions, especially when relocating between high-tax and low-tax states.</p>
                     </li>
                     <li className="flex gap-3">
                       <div className="w-1.5 h-1.5 rounded-full bg-[#F27D26] mt-1.5 shrink-0" />
@@ -2433,7 +3278,11 @@ export default function App() {
                     </li>
                     <li className="flex gap-3">
                       <div className="w-1.5 h-1.5 rounded-full bg-[#F27D26] mt-1.5 shrink-0" />
-                      <p><strong>Medicare IRMAA:</strong> High income from RMDs or large Roth conversions can trigger Income-Related Monthly Adjustment Amounts (IRMAA), increasing Medicare Part B and D premiums by thousands per year.</p>
+                      <p><strong>Medicare IRMAA:</strong> High income from RMDs, NQDC lump-sum payouts, or large Roth conversions can trigger Income-Related Monthly Adjustment Amounts (IRMAA), increasing Medicare Part B and D premiums by thousands per year.</p>
+                    </li>
+                    <li className="flex gap-3">
+                      <div className="w-1.5 h-1.5 rounded-full bg-[#0D9488] mt-1.5 shrink-0" />
+                      <p><strong>NQDC FICA Timing, 409A Penalties &amp; Credit Risk:</strong> Under IRC 3121(v)(2), FICA (Social Security &amp; Medicare) taxes on NQDC are typically assessed when earned/vested rather than at distribution; because Decumulate models federal income tax only, FICA is excluded. Real-world NQDC plans are also subject to strict IRC 409A distribution triggers (violations carry a 20% penalty plus interest) and remain unfunded corporate obligations exposed to employer bankruptcy/creditor risk.</p>
                     </li>
                     <li className="flex gap-3">
                       <div className="w-1.5 h-1.5 rounded-full bg-[#F27D26] mt-1.5 shrink-0" />
@@ -2487,7 +3336,7 @@ export default function App() {
                     <strong>INDEMNIFICATION:</strong> By using this tool, you agree to indemnify, defend, and hold harmless the creator, developers, and hosting services from any and all claims, losses, liabilities, or damages (including legal fees) arising from your use of or reliance on this simulation. You assume full and sole responsibility for your financial decisions and outcomes.
                   </p>
                   <p>
-                    <strong>PROFESSIONAL CONSULTATION:</strong> Tax laws are complex, highly individual, and subject to frequent change. Always consult with a qualified tax professional, CPA, or certified financial planner (CFP) before implementing any Roth conversion, gap year, or retirement strategy.
+                    <strong>PROFESSIONAL CONSULTATION:</strong> Tax laws are complex, highly individual, and subject to frequent change. Always consult with a qualified tax professional, CPA, or certified financial planner (CFP) before making major retirement, tax, deferred compensation, or estate planning decisions.
                   </p>
                 </div>
               </div>

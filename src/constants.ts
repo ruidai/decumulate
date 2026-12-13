@@ -71,6 +71,15 @@ export const RMD_TABLE: Record<number, number> = {
   100: 6.4,
 };
 
+// 2026 IRS Defined Contribution Plan Limits per individual (IRC 402(g), 414(v), 415(c))
+// Married Filing Jointly (MFJ) households scale to 2x per-individual limits (two participating spouses).
+export const IRS_LIMITS_2026 = {
+  electiveDeferral: 24500,     // Standard employee elective deferral limit (under age 50)
+  catchUp50: 8000,             // Standard catch-up limit (ages 50-59 and 64+)
+  superCatchUp60to63: 11250,   // SECURE 2.0 enhanced catch-up limit (ages 60-63)
+  total415c: 72000,            // Total annual additions limit excluding catch-ups
+};
+
 export const DEFAULT_PARAMS = {
   currentAge: 45,
   retirementAge: 65,
@@ -87,13 +96,16 @@ export const DEFAULT_PARAMS = {
   gapYearIncome: 0,
   annualRothConversion: 100000,
   incomeIncreaseRate: 0.03,
-  enableGapYear: true,
+  enableGapYear: false,
   avoidEarlyPenalty: true,
   ssStartAge: 67,
   ssAnnualBenefit: 45000,
   currentBrokerageBasis: 250000, // Default to 50% basis
   qualifiedDividendRate: 0.0116,
   ordinaryDividendRate: 0.0002,
-  traditional401kContribution: 23000,
-  megaBackdoorRothAmount: 46000,
+  traditional401kContribution: 49000, // 2026 MFJ combined limit (2 x $24,500)
+  megaBackdoorRothAmount: 95000, // 2026 MFJ remaining 415(c) room (2 x $47,500)
+  maxOutTraditional401k: false,
+  maxOutMegaBackdoorRoth: false,
+  nqdcPlans: [] as import('./types').NqdcElection[],
 };
