@@ -3,6 +3,7 @@ export type NqdcDistributionSchedule = 'lump_sum' | '5_year' | '10_year';
 
 export interface NqdcElection {
   id: string;
+  enabled?: boolean; // Defaults to true when omitted (backwards-compatible with existing URLs)
   contribution: number; // One-time pre-tax deferral amount for this election
   contributionAge: number; // Age when this deferral is deducted from W-2 income
   vestingAge: number; // Age when vesting/distribution begins (min max(currentAge + 5, contributionAge + 1))

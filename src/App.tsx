@@ -470,6 +470,7 @@ export default function App() {
               : minVest;
             return {
               id: typeof item.id === 'string' && item.id.trim() ? item.id : `nqdc-${idx}-${Date.now()}`,
+              enabled: item.enabled !== false,
               contribution: contrib,
               contributionAge: contribAge,
               vestingAge: vestAge,
@@ -493,6 +494,7 @@ export default function App() {
       initialParams.nqdcPlans = [
         {
           id: 'nqdc-legacy-1',
+          enabled: true,
           contribution: Number.isFinite(legacyContribution) ? Math.max(0, legacyContribution) : 100000,
           contributionAge: contribAge,
           vestingAge: vestAge,
@@ -975,6 +977,7 @@ export default function App() {
         : Math.min(100, Math.max(minVest, prev.retirementAge));
       const newPlan: NqdcElection = {
         id: `nqdc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        enabled: true,
         contribution: last ? last.contribution : 100000,
         contributionAge: nextContribAge,
         vestingAge: nextVestAge,
@@ -1009,11 +1012,15 @@ export default function App() {
   };
 
   const currentCalendarYear = new Date().getFullYear();
-  const hasNqdc = params.nqdcPlans.length > 0;
+  const enabledNqdcPlans = useMemo(
+    () => params.nqdcPlans.filter(plan => plan.enabled !== false),
+    [params.nqdcPlans]
+  );
+  const hasNqdc = enabledNqdcPlans.length > 0;
 
-  // Merge overlapping or adjacent NQDC payout windows across all elections for clean chart shading
+  // Merge overlapping or adjacent NQDC payout windows across all enabled elections for clean chart shading
   const nqdcPayoutRanges = useMemo(() => {
-    const raw = params.nqdcPlans
+    const raw = enabledNqdcPlans
       .filter(plan => (plan.contribution || 0) > 0)
       .map(plan => {
         const effContrib = Math.max(params.currentAge, isNaN(plan.contributionAge) ? params.currentAge : plan.contributionAge);
@@ -1034,17 +1041,17 @@ export default function App() {
       }
     }
     return merged;
-  }, [params.nqdcPlans, params.currentAge]);
+  }, [enabledNqdcPlans, params.currentAge]);
 
   const nqdcRequestedByAge = useMemo(() => {
     const totals = new Map<number, number>();
-    for (const plan of params.nqdcPlans) {
+    for (const plan of enabledNqdcPlans) {
       const effContrib = Math.max(params.currentAge, isNaN(plan.contributionAge) ? params.currentAge : plan.contributionAge);
       const amt = Math.max(0, plan.contribution || 0);
       totals.set(effContrib, (totals.get(effContrib) || 0) + amt);
     }
     return totals;
-  }, [params.nqdcPlans, params.currentAge]);
+  }, [enabledNqdcPlans, params.currentAge]);
 
   const currentYearIrsLimits = useMemo(
     () => getIrs401kLimits(params.currentAge, 1, params.filingStatus),
@@ -1693,7 +1700,9 @@ export default function App() {
                     </AppTooltip>
                     {params.nqdcPlans.length > 0 && (
                       <span className="text-[10px] font-bold text-[#0D9488] tabular-nums">
-                        ({params.nqdcPlans.length})
+                        ({enabledNqdcPlans.length === params.nqdcPlans.length
+                          ? params.nqdcPlans.length
+                          : `${enabledNqdcPlans.length}/${params.nqdcPlans.length}`})
                       </span>
                     )}
                   </div>
@@ -1714,6 +1723,7 @@ export default function App() {
                 ) : (
                   <div className="space-y-3">
                     {params.nqdcPlans.map((plan, index) => {
+                      const isEnabled = plan.enabled !== false;
                       const effContribAge = Math.max(
                         params.currentAge,
                         isNaN(plan.contributionAge) ? params.currentAge : plan.contributionAge
@@ -1725,8 +1735,9 @@ export default function App() {
                       );
                       const contribYearData = results.years.find(y => y.age === effContribAge);
                       const totalRequestedThisAge = nqdcRequestedByAge.get(effContribAge) || 0;
-                      const isZeroW2 = (plan.contribution || 0) > 0 && contribYearData && contribYearData.nqdcContribution === 0;
+                      const isZeroW2 = isEnabled && (plan.contribution || 0) > 0 && contribYearData && contribYearData.nqdcContribution === 0;
                       const isCappedW2 =
+                        isEnabled &&
                         (plan.contribution || 0) > 0 &&
                         contribYearData &&
                         contribYearData.nqdcContribution > 0 &&
@@ -1735,130 +1746,166 @@ export default function App() {
                       return (
                         <div
                           key={plan.id}
-                          className="p-3 bg-white border border-[#141414]/10 rounded-xl space-y-3"
+                          className={cn(
+                            "p-3 bg-white border rounded-xl space-y-3 transition-colors",
+                            isEnabled ? "border-[#141414]/10" : "border-[#141414]/6 bg-[#F5F5F4]/40"
+                          )}
                         >
-                          <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-1.5">
-                              <span className="w-2 h-2 rounded-full bg-[#0D9488]" />
-                              <span className="text-[11px] font-bold text-[#141414]">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={cn(
+                                  "w-2 h-2 rounded-full shrink-0 transition-colors",
+                                  isEnabled ? "bg-[#0D9488]" : "bg-[#141414]/25"
+                                )}
+                              />
+                              <span
+                                className={cn(
+                                  "text-[11px] font-bold truncate transition-colors",
+                                  isEnabled ? "text-[#141414]" : "text-[#141414]/45"
+                                )}
+                              >
                                 Election #{index + 1}
                               </span>
-                              <span className="text-[10px] text-[#141414]/40 tabular-nums">
+                              <span className="text-[10px] text-[#141414]/40 tabular-nums shrink-0">
                                 · Age {effContribAge} → {effVestAge}
                               </span>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveNqdcPlan(plan.id)}
-                              aria-label={`Remove NQDC Election ${index + 1}`}
-                              className="p-1 rounded-md text-[#141414]/35 hover:text-red-500 hover:bg-red-50 transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-
-                          <NumericInput
-                            value={plan.contribution}
-                            onChange={(val) => handleUpdateNqdcPlan(plan.id, { contribution: val })}
-                            label="Pre-Tax Deferral"
-                            indicatorColor="#0D9488"
-                            tooltip="Pre-tax deferral deducted from your W-2 salary in this election's contribution year (total deferrals in the same year are capped at W-2 income remaining after your Traditional 401k contribution)."
-                          />
-
-                          <div className="grid grid-cols-2 gap-2.5">
-                            <div>
-                              <div className="flex items-center justify-between mb-1">
-                                <label className="block text-xs font-medium">Contrib. Age</label>
-                                <span className="text-[10px] text-[#141414]/40 tabular-nums">
-                                  {currentCalendarYear + (effContribAge - params.currentAge)}
-                                </span>
-                              </div>
-                              <input
-                                type="number"
-                                min={params.currentAge}
-                                max={94}
-                                value={getInputValue(plan.contributionAge)}
-                                onChange={(e) => handleUpdateNqdcPlan(plan.id, { contributionAge: parseInt(e.target.value) })}
-                                onBlur={() => {
-                                  if (isNaN(plan.contributionAge) || plan.contributionAge < params.currentAge) {
-                                    handleUpdateNqdcPlan(plan.id, { contributionAge: params.currentAge });
-                                  } else if (plan.contributionAge > 94) {
-                                    handleUpdateNqdcPlan(plan.id, { contributionAge: 94 });
-                                  }
-                                }}
-                                className="w-full bg-[#F5F5F4] border-none rounded-lg px-2.5 py-1.5 text-sm tabular-nums focus:ring-2 focus:ring-[#0D9488]"
-                              />
-                            </div>
-                            <div>
-                              <div className="flex items-center justify-between mb-1">
-                                <AppTooltip content="Must be at least 5 years from your current age and after this election's contribution age.">
-                                  <label className="block text-xs font-medium cursor-help border-b border-dotted border-[#141414]/15">Vesting Age</label>
-                                </AppTooltip>
-                                <span className="text-[10px] text-[#141414]/40 tabular-nums">
-                                  {currentCalendarYear + (effVestAge - params.currentAge)}
-                                </span>
-                              </div>
-                              <input
-                                type="number"
-                                min={minVestAge}
-                                max={100}
-                                value={getInputValue(plan.vestingAge)}
-                                onChange={(e) => handleUpdateNqdcPlan(plan.id, { vestingAge: parseInt(e.target.value) })}
-                                onBlur={() => {
-                                  if (isNaN(plan.vestingAge) || plan.vestingAge < minVestAge) {
-                                    handleUpdateNqdcPlan(plan.id, { vestingAge: minVestAge });
-                                  } else if (plan.vestingAge > 100) {
-                                    handleUpdateNqdcPlan(plan.id, { vestingAge: 100 });
-                                  }
-                                }}
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={isEnabled}
+                                aria-label={`${isEnabled ? 'Disable' : 'Enable'} NQDC Election ${index + 1}`}
+                                title={isEnabled ? 'Disable election' : 'Enable election'}
+                                onClick={() => handleUpdateNqdcPlan(plan.id, { enabled: !isEnabled })}
                                 className={cn(
-                                  "w-full bg-[#F5F5F4] border-none rounded-lg px-2.5 py-1.5 text-sm tabular-nums focus:ring-2 focus:ring-[#0D9488]",
-                                  !isNaN(plan.vestingAge) && plan.vestingAge < minVestAge && "ring-2 ring-amber-500"
+                                  "relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0D9488]",
+                                  isEnabled ? "bg-[#0D9488]" : "bg-[#141414]/20"
                                 )}
-                              />
+                              >
+                                <span
+                                  className={cn(
+                                    "inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform",
+                                    isEnabled ? "translate-x-3.5" : "translate-x-0.5"
+                                  )}
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveNqdcPlan(plan.id)}
+                                aria-label={`Remove NQDC Election ${index + 1}`}
+                                title="Delete election"
+                                className="p-1 rounded-md text-[#141414]/35 hover:text-red-500 hover:bg-red-50 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </div>
                           </div>
 
-                          {!isNaN(plan.vestingAge) && plan.vestingAge < minVestAge && (
-                            <p className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug">
-                              Vesting must be at least age {minVestAge} (5+ yrs out &amp; after contrib. age). Using age {minVestAge}.
-                            </p>
-                          )}
+                          <div className={cn("space-y-3 transition-opacity duration-200", !isEnabled && "opacity-40 pointer-events-none")}>
+                            <NumericInput
+                              value={plan.contribution}
+                              onChange={(val) => handleUpdateNqdcPlan(plan.id, { contribution: val })}
+                              label="Pre-Tax Deferral"
+                              tooltip="Pre-tax deferral deducted from your W-2 salary in this election's contribution year (total deferrals in the same year are capped at W-2 income remaining after your Traditional 401k contribution)."
+                            />
 
-                          {isZeroW2 && (
-                            <p className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug">
-                              No W-2 income available at age {effContribAge} (retired or $0 gap year), so deferral is $0.
-                            </p>
-                          )}
-
-                          {isCappedW2 && contribYearData && (
-                            <p className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug tabular-nums">
-                              Age {effContribAge} deferrals capped at available W-2 income after 401(k): {formatCurrency(contribYearData.nqdcContribution)}.
-                            </p>
-                          )}
-
-                          <div>
-                            <label className="block text-[11px] font-medium text-[#141414]/70 mb-1">Distribution Schedule</label>
-                            <div className="grid grid-cols-3 gap-1 p-1 bg-[#F5F5F4] rounded-lg">
-                              {([
-                                { id: 'lump_sum', label: 'Lump Sum' },
-                                { id: '5_year', label: '5 Years' },
-                                { id: '10_year', label: '10 Years' },
-                              ] as const).map((opt) => (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  onClick={() => handleUpdateNqdcPlan(plan.id, { distributionSchedule: opt.id })}
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <div>
+                                <div className="flex items-center justify-between mb-1">
+                                  <label className="block text-xs font-medium">Contrib. Age</label>
+                                  <span className="text-[10px] text-[#141414]/40 tabular-nums">
+                                    {currentCalendarYear + (effContribAge - params.currentAge)}
+                                  </span>
+                                </div>
+                                <input
+                                  type="number"
+                                  min={params.currentAge}
+                                  max={94}
+                                  value={getInputValue(plan.contributionAge)}
+                                  onChange={(e) => handleUpdateNqdcPlan(plan.id, { contributionAge: parseInt(e.target.value) })}
+                                  onBlur={() => {
+                                    if (isNaN(plan.contributionAge) || plan.contributionAge < params.currentAge) {
+                                      handleUpdateNqdcPlan(plan.id, { contributionAge: params.currentAge });
+                                    } else if (plan.contributionAge > 94) {
+                                      handleUpdateNqdcPlan(plan.id, { contributionAge: 94 });
+                                    }
+                                  }}
+                                  className="w-full bg-[#F5F5F4] border-none rounded-lg px-2.5 py-1.5 text-sm tabular-nums focus:ring-2 focus:ring-[#0D9488]"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex items-center justify-between mb-1">
+                                  <AppTooltip content="Must be at least 5 years from your current age and after this election's contribution age.">
+                                    <label className="block text-xs font-medium cursor-help border-b border-dotted border-[#141414]/15">Vesting Age</label>
+                                  </AppTooltip>
+                                  <span className="text-[10px] text-[#141414]/40 tabular-nums">
+                                    {currentCalendarYear + (effVestAge - params.currentAge)}
+                                  </span>
+                                </div>
+                                <input
+                                  type="number"
+                                  min={minVestAge}
+                                  max={100}
+                                  value={getInputValue(plan.vestingAge)}
+                                  onChange={(e) => handleUpdateNqdcPlan(plan.id, { vestingAge: parseInt(e.target.value) })}
+                                  onBlur={() => {
+                                    if (isNaN(plan.vestingAge) || plan.vestingAge < minVestAge) {
+                                      handleUpdateNqdcPlan(plan.id, { vestingAge: minVestAge });
+                                    } else if (plan.vestingAge > 100) {
+                                      handleUpdateNqdcPlan(plan.id, { vestingAge: 100 });
+                                    }
+                                  }}
                                   className={cn(
-                                    "py-1.5 px-1.5 rounded-md text-[11px] font-semibold transition-all whitespace-nowrap cursor-pointer",
-                                    plan.distributionSchedule === opt.id
-                                      ? "bg-[#0D9488] text-white shadow-xs"
-                                      : "text-[#141414]/60 hover:text-[#141414]"
+                                    "w-full bg-[#F5F5F4] border-none rounded-lg px-2.5 py-1.5 text-sm tabular-nums focus:ring-2 focus:ring-[#0D9488]",
+                                    !isNaN(plan.vestingAge) && plan.vestingAge < minVestAge && "ring-2 ring-amber-500"
                                   )}
-                                >
-                                  {opt.label}
-                                </button>
-                              ))}
+                                />
+                              </div>
+                            </div>
+
+                            {!isNaN(plan.vestingAge) && plan.vestingAge < minVestAge && (
+                              <p className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug">
+                                Vesting must be at least age {minVestAge} (5+ yrs out &amp; after contrib. age). Using age {minVestAge}.
+                              </p>
+                            )}
+
+                            {isZeroW2 && (
+                              <p className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug">
+                                No W-2 income available at age {effContribAge} (retired or $0 gap year), so deferral is $0.
+                              </p>
+                            )}
+
+                            {isCappedW2 && contribYearData && (
+                              <p className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug tabular-nums">
+                                Age {effContribAge} deferrals capped at available W-2 income after 401(k): {formatCurrency(contribYearData.nqdcContribution)}.
+                              </p>
+                            )}
+
+                            <div>
+                              <label className="block text-[11px] font-medium text-[#141414]/70 mb-1">Distribution Schedule</label>
+                              <div className="grid grid-cols-3 gap-1 p-1 bg-[#F5F5F4] rounded-lg">
+                                {([
+                                  { id: 'lump_sum', label: 'Lump Sum' },
+                                  { id: '5_year', label: '5 Years' },
+                                  { id: '10_year', label: '10 Years' },
+                                ] as const).map((opt) => (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={() => handleUpdateNqdcPlan(plan.id, { distributionSchedule: opt.id })}
+                                    className={cn(
+                                      "py-1.5 px-1.5 rounded-md text-[11px] font-semibold transition-all whitespace-nowrap cursor-pointer",
+                                      plan.distributionSchedule === opt.id
+                                        ? "bg-[#0D9488] text-white shadow-xs"
+                                        : "text-[#141414]/60 hover:text-[#141414]"
+                                    )}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
                             </div>
                           </div>
                         </div>
@@ -2112,10 +2159,11 @@ export default function App() {
                             strokeWidth={hoveredData?.age === event.age ? 3 : 2}
                           />
                         ))}
-                        {params.events.filter(event => event.age <= chartMaxAge).map(event => {
+                        {params.events.filter(event => event.age <= chartMaxAge).map((event, idx, filteredEvents) => {
                           const dataPoint = visibleYears.find(y => y.age === event.age);
                           if (!dataPoint) return null;
                           const isHovered = hoveredData?.age === event.age;
+                          const sameAgeIndex = filteredEvents.slice(0, idx).filter(e => e.age === event.age).length;
                           return (
                             <ReferenceDot
                               key={event.id}
@@ -2125,13 +2173,39 @@ export default function App() {
                               fill={event.type === 'expense' ? '#EF4444' : '#059669'}
                               stroke="white"
                               strokeWidth={2}
-                              label={isHovered ? {
-                                value: `${event.name}: ${formatCurrency(Math.abs(event.amount))}`,
-                                position: 'top',
-                                fill: event.type === 'expense' ? '#EF4444' : '#059669',
-                                fontSize: 12,
-                                fontWeight: 'bold',
-                                offset: 15
+                              label={isHovered ? (props: any) => {
+                                const { viewBox } = props || {};
+                                if (!viewBox || typeof viewBox.x !== 'number' || typeof viewBox.y !== 'number') return null;
+                                const cx = viewBox.x + (viewBox.width || 0) / 2;
+                                const dotTop = viewBox.y;
+                                const dotBottom = viewBox.y + (viewBox.height || 0);
+                                const labelY = dotBottom > 325
+                                  ? Math.max(48, dotTop - 12 - sameAgeIndex * 18)
+                                  : Math.max(dotBottom + 18, 48) + sameAgeIndex * 18;
+                                const textAnchor =
+                                  event.age <= params.currentAge + 2
+                                    ? 'start'
+                                    : event.age >= chartMaxAge - 2
+                                    ? 'end'
+                                    : 'middle';
+                                const labelX =
+                                  textAnchor === 'start' ? cx + 6 : textAnchor === 'end' ? cx - 6 : cx;
+                                const color = event.type === 'expense' ? '#EF4444' : '#059669';
+                                return (
+                                  <text
+                                    x={labelX}
+                                    y={labelY}
+                                    textAnchor={textAnchor}
+                                    fill={color}
+                                    fontSize={12}
+                                    fontWeight="bold"
+                                    stroke="white"
+                                    strokeWidth={3.5}
+                                    paintOrder="stroke"
+                                  >
+                                    {`${event.name}: ${formatCurrency(Math.abs(event.amount))}`}
+                                  </text>
+                                );
                               } : undefined}
                             />
                           );

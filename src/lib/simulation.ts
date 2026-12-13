@@ -50,7 +50,9 @@ export function runSimulation(params: SimulationParams): SimulationResult {
   const gapYearIncome = sanitize(params.gapYearIncome);
   const annualRothConversion = sanitize(params.annualRothConversion);
 
-  const nqdcTranches = (params.nqdcPlans || []).map((plan) => {
+  const nqdcTranches = (params.nqdcPlans || [])
+    .filter((plan) => plan.enabled !== false)
+    .map((plan) => {
     const contribution = Math.max(0, sanitize(plan.contribution));
     const contributionAge = Math.max(currentAge, sanitize(plan.contributionAge));
     const minVestingAge = Math.max(currentAge + 5, contributionAge + 1);
